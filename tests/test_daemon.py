@@ -16,7 +16,7 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(TESTS), TESTS]
 from cib import daemon  # noqa: E402
 from cib.builder import BuilderError, ConnectionLost, new_attempt  # noqa: E402
-from cib.daemon import KEEP_DAYS, LOST_AFTER, MAX_TRIES, UNCLEAN_AFTER, Daemon, Problem  # noqa: E402
+from cib.daemon import KEEP_DAYS, LOST_AFTER, MAX_TRIES, UNCLEAN_AFTER, UNWANTED, Daemon, Problem  # noqa: E402
 from cib.schedule import QUIET_WAIT  # noqa: E402
 from cib.snapshot import Snapshot  # noqa: E402
 from test_runner import git, write  # noqa: E402
@@ -162,6 +162,98 @@ class Case(unittest.TestCase):
 
     def state(self, id):
         return self.job(id)["state"]
+
+
+class Unwanted(Case):
+    """Nobody asks about a waiting job any more, for example because the agent that sent it has quit."""
+
+    def setUp(self):
+        super().setUp()
+        self.host("x")
+        self.daemon()
+        self.world.hosts["x"]["load"]["busy_cpus"] = 15
+        self.r = self.repo()
+        self.id = self.submit(self.r)
+        self.d.schedule()
+
+    def pass_time(self, seconds):
+        for _ in range(int(seconds // 50)):
+            self.time += 50
+            self.d.schedule()
+
+    def left(self, id=None):
+        """The state, without asking the service."""
+        return self.d.store.get(id or self.id)["state"]
+
+    def test_it_is_cancelled_after_two_hours(self):
+        self.pass_time(UNWANTED - 50)
+        self.assertEqual(self.left(), "queued")
+        self.pass_time(50)
+        job = self.job(self.id)
+        self.assertEqual((job["state"], self.world.started, os.listdir(self.d.home + "/snapshots")), ("cancelled", [], []))
+        self.assertIn("nobody asked about it for 2 hours", job["reason"])
+
+    def test_every_question_about_it_counts(self):
+        for ask in (lambda: self.ask("status", id=self.id), lambda: self.ask("wait", id=self.id, seconds=0),
+                    lambda: self.ask("list", checkout=self.r), lambda: self.submit(self.r)):
+            self.pass_time(UNWANTED - 50)
+            ask()
+        self.pass_time(UNWANTED - 50)
+        self.assertEqual(self.left(), "queued")
+        self.ask("list")  # everybody's jobs: says nothing about this one
+        self.pass_time(50)
+        self.assertEqual(self.left(), "cancelled")
+
+    def test_it_can_be_kept(self):
+        write(self.r, "n.txt", "x")
+        kept = self.submit(self.r, keep=True)
+        self.assertEqual(self.submit(self.r), kept)  # sending it again takes nothing back
+        self.pass_time(UNWANTED * 2)
+        self.assertEqual((self.left(), self.left(kept)), ("cancelled", "queued"))
+
+    def test_a_waiting_job_can_be_kept_later(self):
+        self.assertEqual(self.submit(self.r, keep=True), self.id)
+        self.pass_time(UNWANTED * 2)
+        self.assertEqual(self.left(), "queued")
+
+    def test_time_in_which_nobody_could_ask_does_not_count(self):
+        self.pass_time(UNWANTED - 50)
+        for jump in (UNWANTED * 5, -3600):  # the computer slept, or its clock was set back
+            self.time += jump
+            self.d.schedule()
+            self.assertEqual(self.left(), "queued")
+            self.pass_time(UNWANTED - 50)
+        self.restart()
+        self.pass_time(UNWANTED - 50)
+        self.assertEqual(self.left(), "queued")
+        self.pass_time(100)
+        self.assertEqual(self.left(), "cancelled")
+
+    def test_who_waits_for_it_learns_it_at_once(self):
+        waits, answers, real = threading.Event(), [], self.d.changed.wait
+        self.d.changed.wait = lambda seconds: (waits.set(), real(seconds))
+        waiter = threading.Thread(target=lambda: answers.append(self.ask("wait", id=self.id, seconds=60)))
+        waiter.start()
+        self.assertTrue(waits.wait(20))
+        self.pass_time(UNWANTED + 50)
+        waiter.join(20)
+        self.assertEqual([a["state"] for a in answers], ["cancelled"])
+        waiter.join()
+
+    def test_a_job_sent_back_to_the_queue_begins_again(self):
+        self.d.store.move(self.id, "queued", "launching", self.time, host="x")
+        self.pass_time(UNWANTED * 2)
+        self.d.store.move(self.id, "launching", "queued", self.time)
+        self.pass_time(UNWANTED - 50)
+        self.assertEqual(self.left(), "queued")
+        self.pass_time(100)
+        self.assertEqual(self.left(), "cancelled")
+
+    def test_a_started_job_goes_on(self):
+        self.world.hosts["x"]["load"]["busy_cpus"] = 0
+        self.turn()
+        self.pass_time(UNWANTED * 2)
+        self.assertEqual(self.left(), "running")
 
 
 class Life(Case):

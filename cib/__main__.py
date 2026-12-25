@@ -45,6 +45,7 @@ def parser():
         s.add_argument("--commit", help="test this commit instead of the current files")
         s.add_argument("--fresh", action="store_true", help="also delete old build output first")
         s.add_argument("--host", help="only on this builder")
+        s.add_argument("--keep", action="store_true", help="let it wait even if nobody asks about it for hours")
         add_json(s)
         if name == "run":
             s.add_argument("--max", type=minutes, default=9, help="minutes to wait (default 9)")
@@ -91,6 +92,14 @@ def show(job):
     return "%s  %-9s %s/%s%s  %s" % (job["id"], job["state"], job["project"], job["name"], where, job["checkout"])
 
 
+def waiting(job):
+    """Print what a queued job waits for."""
+    for line in job["waiting"]:
+        print("  waiting for " + line, flush=True)
+    if job["state"] == "queued" and job.get("keep") is False:  # an older service does not say
+        print("  cancelled if nobody asks about it for 2 hours while it waits; submit it with --keep to prevent that", flush=True)
+
+
 def report(job, as_json=False):
     """Print a job's outcome. The last line is always the result."""
     word = WORDS.get(job["state"], "STILL RUNNING")
@@ -99,8 +108,7 @@ def report(job, as_json=False):
         return direct.EXIT[word]
     if word == "STILL RUNNING":
         print(show(job))
-        for line in job["waiting"]:
-            print("  waiting for " + line)
+        waiting(job)
         return finish(word, "wait again: cib wait %s" % job["id"])
     if job["log"]:
         with open(job["log"], errors="replace") as f:
@@ -126,7 +134,7 @@ def report(job, as_json=False):
 
 
 def submit(a):
-    job = ask("submit", checkout=os.getcwd(), job=a.job, commit=a.commit, fresh=a.fresh, host=a.host)
+    job = ask("submit", checkout=os.getcwd(), job=a.job, commit=a.commit, fresh=a.fresh, host=a.host, keep=a.keep)
     if a.json and a.command == "submit":
         print(json.dumps(job))
         return job
@@ -136,8 +144,7 @@ def submit(a):
         print("QUEUED, NOT A RESULT: job %s%s\n  checkout %s\n  commit %s\n  files %s" % (
             job["id"], "" if job["new"] else " (already active for the same files)", job["checkout"], job["head"], job["tree"]),
             flush=True)
-        for line in job["waiting"]:
-            print("  waiting for " + line, flush=True)
+        waiting(job)
         if a.command == "submit":
             print("result: cib wait %s" % job["id"], flush=True)
     return job

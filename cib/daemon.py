@@ -30,6 +30,8 @@ UNCLEAN_AFTER = 300    # seconds to keep trying to clean up after a job
 STALE = 90             # seconds after which a measured load says nothing any more
 MAX_TRIES = 3          # starts of a job that never began to run
 KEEP_DAYS = 14
+UNWANTED = 7200        # seconds without a question about a waiting job until it is cancelled
+ASLEEP = 60            # seconds between two rounds after which nobody could have asked meanwhile
 SLOT = 300             # seconds of measured load that are kept as one average
 
 
@@ -70,6 +72,7 @@ class Daemon:
             raise Problem("the balancer is already running")
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
+        self.asked, self.round = {}, 0  # when somebody last asked about each waiting job; the latest round
         self.store = Store(home + "/queue.db")
         self.hosts, self.starting = {}, set()  # starting: attempts with a thread at work
         shutil.rmtree(home + "/tmp", ignore_errors=True)
@@ -321,6 +324,7 @@ class Daemon:
     def schedule(self):
         """Start every queued job that has room now."""
         self.reload()
+        self.drop_unwanted()
         while True:
             with self.changed:
                 hosts, running, now = self.view()
@@ -335,6 +339,22 @@ class Daemon:
                 self.changed.notify_all()
                 host = self.hosts[where.name]
             self.spawn(self.launch, host, started)
+
+    def drop_unwanted(self):
+        """Cancel waiting jobs that nobody has asked about for long: whoever sent them has probably quit."""
+        with self.changed:
+            now = self.now()
+            if not 0 <= now - self.round <= ASLEEP:
+                self.asked = {}  # the balancer or its computer was down, so begin again
+            self.round = now
+            queued = self.store.queued()
+            self.asked = {j["id"]: self.asked.get(j["id"], now) for j in queued}
+            for job in queued:
+                if now - self.asked[job["id"]] >= UNWANTED and not job["keep"]:
+                    self.store.move(job["id"], "queued", "cancelled", now, reason="nobody asked about it for %d hours while it "
+                                    "waited; submit it again if it is still needed" % (UNWANTED / 3600))
+                    shutil.rmtree(self.snapshot(job["id"]), ignore_errors=True)
+                    self.changed.notify_all()
 
     def launch(self, host, job):
         try:
@@ -416,7 +436,9 @@ class Daemon:
                     known, new = self.store.add(
                         id, now=self.now(), project=project, checkout=snap.root, name=name, tree=snap.tree, head=snap.head,
                         command=spec["command"], setup=spec["setup"], cpus=spec["cpus"], memory_mb=spec["memory_mb"],
-                        timeout=spec["timeout_minutes"] * 60, hosts=wanted, fresh=bool(r.get("fresh")), quiet=spec["quiet"])
+                        timeout=spec["timeout_minutes"] * 60, hosts=wanted, fresh=bool(r.get("fresh")), quiet=spec["quiet"],
+                        keep=bool(r.get("keep")))
+                    self.asked[known] = self.now()
                     self.changed.notify_all()
         except BaseException:
             shutil.rmtree(self.snapshot(id), ignore_errors=True)
@@ -437,9 +459,11 @@ class Daemon:
         return job
 
     def find(self, r):
-        job = self.locked(self.store.get, r["id"])
-        if not job:
-            raise Problem("no such job: %s" % r["id"])
+        with self.lock:
+            job = self.store.get(r["id"])
+            if not job:
+                raise Problem("no such job: %s" % r["id"])
+            self.asked[job["id"]] = self.now()
         return job
 
     def op_status(self, r):
@@ -484,6 +508,8 @@ class Daemon:
         if r.get("checkout"):
             here = os.path.realpath(r["checkout"])
             jobs = [j for j in jobs if here == j["checkout"] or here.startswith(j["checkout"] + "/")]
+            with self.lock:
+                self.asked.update((j["id"], self.now()) for j in jobs)
         return [self.describe(j) for j in jobs[-int(r.get("limit", 20)):]]
 
     def op_same(self, r):

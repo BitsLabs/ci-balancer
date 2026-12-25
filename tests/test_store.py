@@ -47,10 +47,11 @@ class Saving(StoreCase):
 
     def test_queue_of_an_older_version(self):
         self.add()
-        self.s.db.execute("ALTER TABLE jobs DROP COLUMN setup")
+        for column in ("setup", "keep"):
+            self.s.db.execute("ALTER TABLE jobs DROP COLUMN " + column)
         self.s.close()
         self.s = self.open()
-        self.assertEqual((self.s.get("j1")["state"], self.s.get("j1")["setup"]), ("queued", ""))
+        self.assertEqual([self.s.get("j1")[k] for k in ("state", "setup", "keep")], ["queued", "", False])
         self.assertEqual(self.add("j2"), ("j1", False))
 
     def test_file_is_private(self):

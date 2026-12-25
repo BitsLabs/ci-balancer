@@ -20,7 +20,7 @@ TABLE = """CREATE TABLE IF NOT EXISTS jobs (
     host TEXT, attempt TEXT, tries INTEGER NOT NULL DEFAULT 0, started REAL, lost_since REAL,
     unclean_since REAL, finished REAL,
     reason TEXT, stopped TEXT, noisy INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT 'null',
-    setup TEXT NOT NULL DEFAULT '')"""
+    setup TEXT NOT NULL DEFAULT '', keep INTEGER NOT NULL DEFAULT 0)"""
 NOTES = ("CREATE TABLE IF NOT EXISTS drained (host TEXT PRIMARY KEY)",
          # Attempts the balancer gave up on. Their remains must go before the host gets new jobs.
          # Builders with their settings, so that their jobs can be followed when a host file vanishes.
@@ -43,8 +43,10 @@ class Store:
         self.db.execute("PRAGMA synchronous = FULL")
         for table in (TABLE, *NOTES):
             self.db.execute(table)
-        if "setup" not in {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}:  # made by an older version
-            self.db.execute("ALTER TABLE jobs ADD COLUMN setup TEXT NOT NULL DEFAULT ''")
+        there = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        for column in ("setup TEXT NOT NULL DEFAULT ''", "keep INTEGER NOT NULL DEFAULT 0"):
+            if column.split()[0] not in there:  # made by an older version
+                self.db.execute("ALTER TABLE jobs ADD COLUMN " + column)
 
     def close(self):
         self.db.close()
@@ -53,14 +55,17 @@ class Store:
         jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs " + rest, values)]
         for job in jobs:
             job.update(hosts=json.loads(job["hosts"]), result=json.loads(job["result"]), cancel=bool(job["cancel"]),
-                       fresh=bool(job["fresh"]), quiet=bool(job["quiet"]), noisy=bool(job["noisy"]))
+                       fresh=bool(job["fresh"]), quiet=bool(job["quiet"]), noisy=bool(job["noisy"]), keep=bool(job["keep"]))
             for key in ("cpus", "memory_mb", "timeout"):
                 if job[key] == int(job[key]):
                     job[key] = int(job[key])  # scripts compare it as text
         return jobs
 
-    def add(self, id, now, **job):
-        """Queue a job. Returns (id, True), or (id of the same job, False) if that one is still active."""
+    def add(self, id, now, keep=False, **job):
+        """Queue a job. Returns (id, True), or (id of the same job, False) if that one is still active.
+
+        With keep, it also waits while nobody asks about it.
+        """
         job["hosts"] = json.dumps(job["hosts"])
         values = [job[k] for k in SAME]
         with self.db:
@@ -68,9 +73,11 @@ class Store:
             same = self.select("WHERE cancel = 0 AND state IN ('queued', 'launching', 'running') AND "
                                + " AND ".join(k + " = ?" for k in SAME), *values)
             if same:
+                if keep:
+                    self.db.execute("UPDATE jobs SET keep = 1 WHERE id = ?", (same[0]["id"],))
                 return same[0]["id"], False
-            self.db.execute("INSERT INTO jobs (id, submitted, state, %s) VALUES (?, ?, 'queued'%s)"
-                            % (", ".join(SAME), ", ?" * len(SAME)), [id, now, *values])
+            self.db.execute("INSERT INTO jobs (id, submitted, keep, state, %s) VALUES (?, ?, ?, 'queued'%s)"
+                            % (", ".join(SAME), ", ?" * len(SAME)), [id, now, keep, *values])
             return id, True
 
     def move(self, id, old, new, now, host=None, result=None, reason=None, attempt=None):

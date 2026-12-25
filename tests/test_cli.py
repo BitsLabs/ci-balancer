@@ -57,6 +57,29 @@ class Shell(Case):
 
 
 class Using(Shell):
+    def test_a_waiting_job_says_that_someone_must_ask(self):
+        self.start()
+        self.world.hosts["x"]["load"]["busy_cpus"] = 15
+        self.turn()
+        for args in (("submit",), ("run", "--max", "0")):
+            self.assertIn("cancelled if nobody asks about it for 2 hours", self.cib(*args)[1])
+        code, out = self.cib("submit", "--keep")
+        self.assertEqual((code, "nobody asks" in out), (0, False), out)
+        self.assertEqual([j["keep"] for j in self.ask("list")], [True])
+        self.assertNotIn("nobody asks", self.cib("wait", "--max", "0", self.ask("list")[0]["id"])[1])
+        self.cib("cancel", self.ask("list")[0]["id"])
+        self.assertEqual(self.last(self.cib("run", "--keep", "--max", "0")[1]), "RESULT: STILL RUNNING")
+        self.assertEqual([j["keep"] for j in self.ask("list")], [True, True])
+
+    def test_service_of_the_version_before(self):
+        """The repository is updated first, the service only by `cib install`."""
+        self.start()
+        real = self.d.describe
+        self.d.describe = lambda job: {k: v for k, v in real(job).items() if k != "keep"}
+        for args, code in ((("submit",), 0), (("run", "--max", "0"), 5)):
+            got, out = self.cib(*args)
+            self.assertEqual((got, "error" in out, "nobody asks" in out), (code, False, False), out)  # that one cancels nothing
+
     def test_whole_log(self):
         """The service saves only the end of a log; the builder has all of it."""
         self.start()
