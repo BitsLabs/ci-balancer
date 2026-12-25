@@ -127,11 +127,6 @@ class Store:
         """Jobs that use room on a host. A lost one may still be running there."""
         return self.select("WHERE state IN ('launching', 'running', 'lost') ORDER BY started, rowid")
 
-    def last_start(self):
-        """When each project last started a job."""
-        return dict(self.db.execute("SELECT project, MAX(started) FROM jobs WHERE started IS NOT NULL GROUP BY project")
-                    .fetchall())
-
     def unclean(self, id, now):
         """Cleaning up failed. Returns when it failed for the first time."""
         self.db.execute("UPDATE jobs SET unclean_since = ? WHERE id = ? AND unclean_since IS NULL", (now, id))
@@ -181,6 +176,7 @@ class Store:
         for settings in found.values():
             if settings.get("spare_cpus", 1) is None:
                 settings["spare_cpus"] = 1  # an older version saved the default like this
+            settings.setdefault("jobs_per_project", 1)  # and did not know this one
         return found
 
     def must_clean(self, host, attempt):

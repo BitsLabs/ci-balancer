@@ -29,7 +29,7 @@ class World:
     """All made-up builders. Each remembers what really runs on it, as a real one would."""
 
     def __init__(self):
-        self.hosts, self.started, self.steps, self.asked = {}, [], [], []
+        self.hosts, self.started, self.steps, self.asked, self.workspaces = {}, [], [], [], []
 
     def add(self, name, cpus=16, memory=32 * GB):
         self.hosts[name] = {"up": True, "jobs": {}, "fail": {}, "load": {
@@ -63,15 +63,18 @@ class FakeBuilder:
         self.reach(op)
         return dict(self.h["load"]) if op == "load" else []
 
-    def who(self, attempt, project, snapshot):
-        return {"attempt": attempt}
+    def who(self, attempt, project, snapshot, job):
+        return {"attempt": attempt, "workspace": (project, snapshot.root, job)}
 
-    def prepare(self, attempt, project, snapshot, fresh):
+    def prepare(self, attempt, project, snapshot, fresh, job):
         self.world.asked.append(("prepare", project, snapshot.head, fresh))
+        self.world.workspaces.append((project, snapshot.root, job))
         self.reach("prepare")
 
     def launch(self, who, snapshot, *args):
         self.world.asked.append(("launch", *args))
+        if who["workspace"] not in self.world.workspaces:
+            raise BuilderError("workspace", "it was not prepared")  # as a real builder would
         self.reach("launch")
         if who["attempt"] not in self.h["jobs"]:
             self.h["jobs"][who["attempt"]] = {"state": "running"}
@@ -199,6 +202,25 @@ class Life(Case):
         with unittest.mock.patch.dict(os.environ, GIT_DIR=other + "/.git", GIT_WORK_TREE=other):
             job = self.ask("submit", checkout=r)
         self.assertEqual((job["project"], job["checkout"]), ("p", os.path.realpath(r)))
+
+    def test_jobs_of_a_project_side_by_side(self):
+        self.host("x", extra="jobs_per_project = 2\n")
+        self.daemon()
+        r = self.repo(config='[jobs.a]\n[jobs.b]\n')
+        first, second, third = (self.submit(r, job=name) for name in ("a", "b", "ci"))
+        self.turn()
+        self.d.schedule()
+        self.assertEqual([self.state(j) for j in (first, second, third)], ["running", "running", "queued"])
+        self.assertEqual(self.world.workspaces, [("p", os.path.realpath(r), "a"), ("p", os.path.realpath(r), "b")])
+        write(r, "n.txt", "x")
+        again = self.submit(r, job="b")  # other files, but the workspace of a running job
+        self.world.end("x", first + "-1")
+        self.ask("cancel", id=third)
+        self.turn()
+        self.assertEqual(self.state(again), "queued")
+        self.world.end("x", second + "-1")
+        self.turn()
+        self.assertEqual(self.state(again), "running")
 
     def test_long_log_keeps_its_end(self):
         self.host("x")
@@ -798,6 +820,7 @@ class HostFiles(Case):
     def test_settings_saved_by_an_older_version(self):
         """It saved null for spare_cpus. A broken file at the first start after the update brings that back."""
         old = dict(self.d.store.known()["x"], spare_cpus=None)
+        del old["jobs_per_project"]  # and it did not know this one
         self.d.store.know("x", old)
         write(self.dir, "hosts/y.toml", "nonsense")
         self.restart()
@@ -896,7 +919,7 @@ class Memory(Case):
 
 
 class Fairness(Case):
-    def test_projects_take_turns_and_room_is_kept(self):
+    def test_first_come_first_served_and_room_is_kept(self):
         self.host("x", cpus=8)  # 7 for jobs
         self.daemon()
         order, repos = [], {p: self.repo(p, "cpus = 4\n".replace("cpus = 4\n", "")) for p in "pqr"}
@@ -914,7 +937,7 @@ class Fairness(Case):
                 order.append(j["project"])
                 self.world.end("x", j["attempt"])
             self.time += 1
-        self.assertEqual("".join(order), "pqrpp")
+        self.assertEqual("".join(order), "pppqr")
 
     def test_busy_or_full_builder_gets_nothing(self):
         self.host("x")
@@ -1084,16 +1107,23 @@ class Expire(Case):
 
     def test_only_old_unused_things_go(self):
         from cib.builder import Builder
-        b, r = Builder("local", self.dir + "/cib"), {p: self.repo(p) for p in ("p", "q", "r")}
+        b, r = Builder("local", self.dir + "/cib"), {p: self.repo(p) for p in ("p", "q", "r", "unclean", "lost", "running")}
         attempts, bases = {}, {}
         for p in r:
             attempts[p] = new_attempt()
             with Snapshot(r[p]) as s:
                 who = b.prepare(attempts[p], p, s)
                 bases[p] = "%s/cib/ws/%s" % (self.dir, who["workspace"])
-                if p != "r":  # that one is still held by its attempt
+                if p in "pq":  # the others are still held by an attempt that was never launched
                     b.launch(who, s, "mkdir -p out/a; touch out/a/b; chmod 500 out/a", 1, 64, 60)
                     self.assertEqual(b.wait(attempts[p], 100, 0.1)["state"], "passed")
+        write(bases["unclean"], "owner", json.dumps(attempts["q"]))
+        for p in ("lost", "running"):
+            write(self.dir, "cib/jobs/%s/lock" % attempts[p], "")
+        held = open("%s/cib/jobs/%s/lock" % (self.dir, attempts["running"]))
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.assertEqual([b.status(attempts[p])["state"] for p in ("lost", "running")], ["lost", "running"])
         for p in r:
             os.utime(bases[p], (1, 1))
         def change(attempt, **changes):
@@ -1108,8 +1138,8 @@ class Expire(Case):
         busy = open(bases["q"] + "/lock")
         self.addCleanup(busy.close)
         fcntl.flock(busy, fcntl.LOCK_EX)
-        self.assertEqual(set(b.call("expire", days=14)), {"jobs/" + attempts["p"], "ws/" + os.path.basename(bases["p"])})
-        self.assertEqual([os.path.isdir(bases[p] + "/src") for p in r], [False, True, True])
+        self.assertEqual(set(b.call("expire", days=14)), {"jobs/" + attempts["p"], "ws/" + os.path.basename(bases["p"]), "ws/" + os.path.basename(bases["r"])})
+        self.assertEqual([os.path.isdir(bases[p] + "/src") for p in r], [False, True, False, True, True, True])
         self.assertEqual((b.status(attempts["p"])["state"], b.status(attempts["q"])["state"]), ("unknown", "passed"))
         self.assertEqual(b.call("expire", days=14), [])
         with Snapshot(r["p"]) as s:  # the workspace can be used again

@@ -3,7 +3,7 @@
 Nothing here stays running except one supervisor per job. Standard library only.
 
 Layout under the root folder (default ~/.cib, readable only by its owner):
-  ws/<key>/src/<project>/   a checkout's workspace, reused so build output stays warm
+  ws/<key>/src/<project>/   the workspace of one job of a checkout, reused so build output stays warm
   ws/<key>/lock             held while a step changes the workspace
   ws/<key>/owner            the attempt that holds the workspace
   ws/<key>/have             commits the workspace is known to hold in full
@@ -339,7 +339,12 @@ class Agent:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                if os.listdir(base) == ["lock"] or self.holder(base) or os.path.getmtime(base) > old:  # each job changes the folder
+                if os.listdir(base) == ["lock"] or os.path.getmtime(base) > old:  # each job changes the folder
+                    continue
+                holder = self.holder(base)
+                state = self.state(holder) if holder else {"state": "unknown"}
+                # "unknown" was prepared long ago and never launched, or even its record has expired.
+                if not (state["state"] == "unknown" or state["state"] in FINISHED and state["clean"]):
                     continue
                 make_writable(base + "/src")
                 shutil.rmtree(base + "/src", ignore_errors=True)  # a container may have left files of other users

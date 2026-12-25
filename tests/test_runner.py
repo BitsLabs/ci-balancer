@@ -95,10 +95,10 @@ class Case(unittest.TestCase):
         with Snapshot(repo):
             pass
 
-    def start(self, repo, command, b=None, attempt=None, timeout=600, commit=None, fresh=False):
+    def start(self, repo, command, b=None, attempt=None, timeout=600, commit=None, fresh=False, job="ci"):
         b, attempt = b or self.b, attempt or self.attempt()
         with Snapshot(repo, commit=commit) as s:
-            who = retry(lambda: b.prepare(attempt, "proj", s, fresh), pause=0.1)
+            who = retry(lambda: b.prepare(attempt, "proj", s, fresh, job), pause=0.1)
             retry(lambda: b.launch(who, s, command, 1, 256, timeout), pause=0.1)
         return attempt
 
@@ -284,7 +284,16 @@ class Workspaces(Case):
         self.assertEqual((self.b.log(a), f.drop, failed), (b"keep\n", (), [1]))
 
     def test_two_checkouts_do_not_share(self):
-        self.assertNotEqual(workspace_key("p", "/a"), workspace_key("p", "/b"))
+        self.assertEqual(len({workspace_key(*k) for k in (("p", "/a", "x"), ("p", "/b", "x"), ("p", "/a", "y"), ("p", "/a", "x"))}), 3)
+
+    def test_two_jobs_of_a_checkout_run_side_by_side(self):
+        r = self.repo()
+        wait = "mkdir -p out; echo $CIB_ATTEMPT > out/mine; for n in $(seq 600); do [ -e go ] && break; sleep 0.1; done; cat out/mine"
+        a, b = (self.start(r, wait, job=name) for name in ("one", "two"))
+        self.until(lambda: all(self.b.status(x)["state"] == "running" for x in (a, b)))
+        self.sh("for d in %s/ws/*/src/proj; do touch $d/go; done" % self.root)
+        for x in (a, b):
+            self.assertEqual((self.b.wait(x, 400, 0.3)["state"], self.b.log(x)), ("passed", x.encode() + b"\n"))
 
     def test_held_workspace_is_refused(self):
         r = self.repo()
@@ -804,7 +813,8 @@ esac
         self.agent = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.agent)
 
-    def start(self, delay, attempt, before=()):
+    def start(self, delay, before=()):
+        attempt = new_attempt()  # cleaning up stops every process with this ID
         docker = write(self.dir, "docker", self.DOCKER % {"dir": self.dir}, 0o755)
         service = subprocess.Popen(["sh", "-c", self.SERVICE % {"dir": self.dir, "delay": delay}])
         self.addCleanup(service.wait)
@@ -826,14 +836,14 @@ esac
         self.test_container_that_appears_late_is_removed(("timeout", "60"))
 
     def test_container_that_appears_late_is_removed(self, before=()):
-        _, clean = self.start(4, "slow-1", before).run(grace=1)
+        _, clean = self.start(4, before).run(grace=1)
         time.sleep(4)
         self.assertTrue(os.path.exists(self.dir + "/made"))
         self.assertEqual((os.path.exists(self.dir + "/box"), clean), (False, True))
 
     def test_client_that_never_finishes_is_ended(self):
         """For example a long image pull: no container ever appears, and the cancel still succeeds."""
-        cleaner = self.start(60, "slow-2")
+        cleaner = self.start(60)
         self.agent.CREATE_WAIT = self.agent.LATE_WATCH = 2
         start = time.time()
         self.assertTrue(cleaner.run(grace=1)[1])
@@ -845,7 +855,7 @@ esac
                        "rm) [ $4 != box-1 ] && rm $4;; esac\n" % self.dir, 0o755)
         for n in (1, 2, 3):
             write(self.dir, "box-%d" % n, "")
-        cleaner = self.agent.Cleaner("slow-3")
+        cleaner = self.agent.Cleaner(new_attempt())
         cleaner.docker_ok = docker
         self.agent.CREATE_WAIT = self.agent.LATE_WATCH = 1
         _, clean = cleaner.run(grace=1)
@@ -866,7 +876,8 @@ esac
             self.assertEqual(self.agent.creates_containers(words.split()), spared, words)
 
     def test_process_with_hidden_environment_is_found(self):
-        number = self.agent.attempt_number("hidden-1")
+        attempt = new_attempt()
+        number = self.agent.attempt_number(attempt)
         code = ("import ctypes,resource,time; resource.setrlimit(10,(%s,)*2); ctypes.CDLL(None).prctl(4,0,0,0,0);"
                 "print(1,flush=True); time.sleep(60)" % number)
         p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
@@ -874,7 +885,7 @@ esac
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         p.stdout.readline()
-        self.assertEqual(self.agent.Cleaner("hidden-1").processes(), {p.pid})
+        self.assertEqual(self.agent.Cleaner(attempt).processes(), {p.pid})
 
 
 class Wrapper(unittest.TestCase):

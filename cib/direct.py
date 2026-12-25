@@ -65,9 +65,9 @@ def run(a):
     with Snapshot(root, commit=a.commit, allow=allow) as snap:
         for w in snap.warnings:
             print("note: " + w)
-        who = builder.who(attempt, project, snap)
+        who = builder.who(attempt, project, snap, a.job)
         try:
-            retry(lambda: builder.prepare(attempt, project, snap, a.fresh))
+            retry(lambda: builder.prepare(attempt, project, snap, a.fresh, a.job))
             retry(lambda: builder.launch(who, snap, spec["command"], spec["cpus"], spec["memory_mb"],
                                          spec["timeout_minutes"] * 60, spec["setup"]))
         except BaseException:

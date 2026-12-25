@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cib.schedule import HOLD_AFTER, QUIET_WAIT, Host, Job, Load, choose, explain, never_fits, room  # noqa: E402
+from cib.schedule import QUIET_WAIT, Host, Job, Load, choose, explain, never_fits, room  # noqa: E402
 
 GB = 1024
 
@@ -15,12 +15,12 @@ def host(name="h", cpus=16, memory=32 * GB, projects=("a", "b", "c", "x", "y"), 
     return Host(name, cpus, memory, frozenset(projects), online, Load(**values), **limits)
 
 
-def job(id, project="a", cpus=2, memory=GB, submitted=0, hosts=None, quiet=False):
-    return Job(id, project, cpus, memory, submitted, hosts, quiet)
+def job(id, project="a", cpus=2, memory=GB, submitted=0, hosts=None, quiet=False, workspace=None):
+    return Job(id, project, cpus, memory, submitted, hosts, quiet, workspace)
 
 
-def pick(queued, hosts, running=(), last_start=None, now=0):
-    chosen = choose(queued, hosts, running, last_start or {}, now)
+def pick(queued, hosts, running=(), now=0):
+    chosen = choose(queued, hosts, running, now)
     return chosen and (chosen[0].id, chosen[1].name)
 
 
@@ -37,6 +37,14 @@ class Room(unittest.TestCase):
         h = host(cpus=10, load={"busy_cpus": 5, "own_cpus": 2, "memory_free": 20 * GB, "own_memory": 4 * GB})
         # outside: 3 cores and 32 - 20 - 4 = 8 GB
         self.assertEqual(room(h, [job(1, cpus=2, memory=4 * GB)]), (4, 16 * GB))
+
+    def test_a_little_outside_work_uses_no_room(self):
+        """Some is always there. Otherwise a job that asks for all there is to give might never start."""
+        self.assertEqual(room(host(load={"busy_cpus": 3.5, "own_cpus": 3}), []), (12, 28 * GB))
+        largest, small = job(1, cpus=15), job(2, "b", submitted=1)
+        self.assertEqual(pick([largest, small], [host(load={"busy_cpus": 0.5})]), (1, "h"))
+        self.assertIsNone(pick([largest, small], [host(load={"busy_cpus": 0.5})], [(job(9, "c"), "h")]))
+        self.assertEqual(pick([largest, small], [host(load={"busy_cpus": 0.6})]), (2, "h"))
 
     def test_jobs_above_their_reservation_are_counted_as_measured(self):
         h = host(cpus=10, load={"busy_cpus": 6, "own_cpus": 6, "memory_free": 22 * GB, "own_memory": 10 * GB})
@@ -72,39 +80,59 @@ class Choose(unittest.TestCase):
         self.assertEqual(pick([job(1, "a")], [host("x"), host("y")], running), (1, "y"))
         self.assertEqual(pick([job(1, "a"), job(2, "b")], [host("x")], running), (2, "x"))
 
+    def test_a_host_may_run_more_jobs_of_a_project(self):
+        h = host("x", jobs_per_project=3)
+        running = [(job(8, workspace="one"), "x"), (job(9, workspace="two"), "x")]
+        self.assertEqual(pick([job(1, workspace="three")], [h], running), (1, "x"))
+        self.assertIsNone(pick([job(1, workspace="three")], [h], running + [(job(7, workspace="four"), "x")]))
+        self.assertIsNone(pick([job(1, workspace="three", cpus=12)], [h], running))  # there must be room as before
+        self.assertIsNone(pick([job(1, workspace="three")], [h], [(job(8, workspace="one", quiet=True), "x")]))
+
+    def test_two_jobs_never_use_one_workspace(self):
+        hosts, running = [host("x", jobs_per_project=3)], [(job(9, workspace="one"), "x")]
+        self.assertIsNone(pick([job(1, workspace="one")], hosts, running))
+        self.assertEqual(pick([job(1, workspace="one"), job(2, workspace="two", submitted=5)], hosts, running), (2, "x"))
+        self.assertEqual(pick([job(1, "b", workspace="one")], hosts, running), (1, "x"))  # another project has another one
+        self.assertIn("the same job of this checkout", explain(job(1, workspace="one"), hosts, running, 0)[0])
+
+    def test_a_large_job_is_not_overtaken_by_its_own_project(self):
+        hosts, running = [host("x", jobs_per_project=3)], [(job(9, workspace="one", cpus=8), "x")]
+        large, small = job(1, workspace="two", cpus=10), job(2, workspace="three", submitted=5)
+        self.assertIsNone(pick([large, small], hosts, running))
+        same = large._replace(workspace="one")  # it waits for that job, not for room
+        self.assertEqual(pick([same, small], hosts, running), (2, "x"))
+
     def test_the_emptiest_host_is_chosen(self):
         self.assertEqual(pick([job(1)], [host("x", load={"busy_cpus": 6}), host("y"), host("z", cpus=12)]), (1, "y"))
 
-    def test_oldest_first_and_projects_take_turns(self):
-        queue = [job(3, "b", submitted=30), job(2, "a", submitted=20), job(1, "a", submitted=10)]
+    def test_first_come_first_served(self):
+        queue = [job(3, "a", submitted=30), job(2, "b", submitted=20), job(1, "b", submitted=10)]
         self.assertEqual(pick(queue, [host()]), (1, "h"))
-        self.assertEqual(pick(queue, [host()], last_start={"a": 100}), (3, "h"))
-        self.assertEqual(pick(queue, [host()], last_start={"a": 100, "b": 101}), (1, "h"))
+        self.assertEqual(pick(queue[:2], [host()], [(job(9, "c"), "h")]), (2, "h"))
 
-    def test_small_job_may_go_first_but_not_forever(self):
-        running = [(job(9, "c", cpus=6), "h")]
+    def test_a_small_job_never_overtakes_a_large_one_that_waits_for_room(self):
+        running = [(job(9, "c", cpus=6), "h"), (job(8, "c", cpus=6), "i")]
         queue = [job(1, "a", cpus=8, submitted=0), job(2, "b", cpus=1, submitted=1)]
-        self.assertEqual(pick(queue, [host(cpus=10)], running, now=HOLD_AFTER - 1), (2, "h"))
-        self.assertIsNone(pick(queue, [host(cpus=10)], running, now=HOLD_AFTER))
-        # Only one host is held, and only one on which the job can run at all.
-        two = [host("h", cpus=10), host("small", cpus=6)]
-        self.assertEqual(pick(queue, two, running, now=HOLD_AFTER), (2, "small"))
+        self.assertIsNone(pick(queue, [host(cpus=10)], running))
+        self.assertIsNone(pick(queue, [host(cpus=10), host("i", cpus=10)], running))  # wherever it may get room first
+        # A host on which the large job can never run is free for others.
+        self.assertEqual(pick(queue, [host("h", cpus=10), host("small", cpus=6)], running), (2, "small"))
 
     def test_host_is_held_only_if_that_can_help(self):
-        late, small = HOLD_AFTER * 9, job(2, "b", cpus=1, submitted=1)
+        small = job(2, "b", cpus=1, submitted=1)
         # Work of others is in the way; keeping our own jobs away changes nothing.
         busy = [host(cpus=16, load={"busy_cpus": 2})]
-        self.assertEqual(pick([job(1, "a", cpus=14), small], busy, now=late), (2, "h"))
-        self.assertEqual(pick([job(1, "a", memory=28 * GB), small], [host(load={"memory_free": 31 * GB})], now=late), (2, "h"))
+        self.assertEqual(pick([job(1, "a", cpus=14), small], busy), (2, "h"))
+        self.assertEqual(pick([job(1, "a", memory=28 * GB), small], [host(load={"memory_free": 31 * GB})]), (2, "h"))
         self.assertEqual(pick([job(1, "a", quiet=True), small], [host(load={"busy_cpus": 3})]), (2, "h"))
         # It waits only for a job of its own project.
         own = [(job(9, "a", cpus=1), "h")]
-        self.assertEqual(pick([job(1, "a"), small], [host()], own, now=late), (2, "h"))
+        self.assertEqual(pick([job(1, "a"), small], [host()], own), (2, "h"))
         self.assertEqual(pick([job(1, "a", quiet=True), small], [host()], own), (2, "h"))
 
     def test_a_job_that_can_never_run_holds_nothing(self):
         queue = [job(1, "a", cpus=99), job(2, "b", submitted=1)]
-        self.assertEqual(pick(queue, [host()], now=HOLD_AFTER * 9), (2, "h"))
+        self.assertEqual(pick(queue, [host()]), (2, "h"))
         self.assertTrue(never_fits(queue[0], [host()]))
         self.assertFalse(never_fits(queue[1], [host()]))
         self.assertFalse(never_fits(job(1), [host(online=False)]))  # it may come back
@@ -113,7 +141,7 @@ class Choose(unittest.TestCase):
 
     def test_waiting_for_an_offline_host_does_not_block_others(self):
         queue = [job(1, "a", hosts=("x",)), job(2, "b", submitted=1)]
-        self.assertEqual(pick(queue, [host("x", online=False), host("y")], now=HOLD_AFTER * 9), (2, "y"))
+        self.assertEqual(pick(queue, [host("x", online=False), host("y")]), (2, "y"))
 
 
 class Quiet(unittest.TestCase):
@@ -131,11 +159,14 @@ class Quiet(unittest.TestCase):
     def test_nothing_starts_beside_it(self):
         self.assertIsNone(pick([job(1, "b")], [host()], [(job(9, "a", quiet=True), "h")]))
 
-    def test_one_host_is_kept_free_for_it(self):
+    def test_each_keeps_one_host_free(self):
         queue = [job(1, "a", quiet=True), job(2, "b", quiet=True, submitted=1), job(3, "c", submitted=2)]
         busy = [(job(8, "x"), "p"), (job(9, "y"), "q")]
-        self.assertEqual(pick(queue, [host("p"), host("q", cpus=12)], busy), (3, "q"))
-        self.assertIsNone(pick(queue, [host("p")], busy))
+        self.assertEqual(pick(queue[1:], [host("p"), host("q", cpus=12)], busy), (3, "q"))
+        self.assertIsNone(pick(queue[1:], [host("p")], busy))
+        self.assertIsNone(pick(queue, [host("p"), host("q", cpus=12)], busy))  # one for each
+        pinned = [queue[0]._replace(hosts=("p",)), queue[1]._replace(hosts=("q",)), queue[2]]
+        self.assertIsNone(pick(pinned, [host("p"), host("q")], busy))
 
     def test_it_does_not_wait_forever(self):
         q = [job(1, quiet=True)]
@@ -156,7 +187,7 @@ class Explain(unittest.TestCase):
                 (host(), [(job(9, "b", quiet=True), "h")], "h: kept quiet for another job"),
                 (host(cpus=5, load={"busy_cpus": 3}), [], "h: 1.0 CPUs and 28672 MB free, needs 2 and 1024"),
                 (host(cpus=2), [], "h: too small"),
-                (host(), [], "h: next in line")):
+                (host(), [], "h: next in line, or behind earlier jobs")):
             self.assertEqual(explain(job(1), [h], running, 0), [words])
         self.assertEqual(explain(job(1, "other"), [host()], [], 0), [])
         self.assertEqual(explain(job(1, quiet=True), [host(load={"busy_cpus": 3})], [], 0), ["h: waiting for it to become quiet"])

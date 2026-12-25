@@ -44,7 +44,6 @@ class Saving(StoreCase):
         job = again.get("j1")
         self.assertEqual((job["state"], job["host"], job["hosts"], job["submitted"], job["started"], job["cpus"]),
                          ("running", "x", ["x", "y"], 100, 110, 2))
-        self.assertEqual(again.last_start(), {"p": 110})
 
     def test_queue_of_an_older_version(self):
         self.add()

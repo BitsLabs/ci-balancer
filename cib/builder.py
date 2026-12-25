@@ -34,9 +34,9 @@ def new_attempt():
     return time.strftime("%Y%m%dt%H%M%S-") + "%08x" % random.SystemRandom().getrandbits(32)
 
 
-def workspace_key(project, checkout):
-    """One workspace per checkout, so two checkouts never share build output."""
-    where = os.uname().nodename + ":" + os.path.realpath(checkout)
+def workspace_key(project, checkout, job="ci"):
+    """One workspace for each job of a checkout, so that these can run side by side and never share build output."""
+    where = "%s:%s\0%s" % (os.uname().nodename, os.path.realpath(checkout), job)
     safe = re.sub(r"[^a-z0-9-]", "-", project.lower()).strip("-")[:40] or "project"
     return "%s-%s" % (safe, hashlib.sha256(where.encode()).hexdigest()[:12])
 
@@ -111,11 +111,11 @@ class Builder:
     # ---- one job
 
     @staticmethod
-    def who(attempt, project, snapshot):
-        return dict(attempt=attempt, project=project, workspace=workspace_key(project, snapshot.root))
+    def who(attempt, project, snapshot, job="ci"):
+        return dict(attempt=attempt, project=project, workspace=workspace_key(project, snapshot.root, job))
 
-    def prepare(self, attempt, project, snapshot, fresh=False):
-        who = self.who(attempt, project, snapshot)
+    def prepare(self, attempt, project, snapshot, fresh=False, job="ci"):
+        who = self.who(attempt, project, snapshot, job)
         pushes, repair = 0, False
         while True:
             try:

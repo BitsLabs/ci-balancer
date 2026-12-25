@@ -5,4 +5,5 @@
 # spare_cpus = 1               # what jobs never get
 # spare_memory_mb = 4096
 # spare_disk_percent = 15
+# jobs_per_project = 1         # how many jobs of one project may run at once
 projects = ["myproject", "other"]

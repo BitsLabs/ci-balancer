@@ -12,7 +12,7 @@ The command is `cib`, on the computer the balancer runs on. `cib rules` prints t
 2. **Linux jobs run in Docker.** The builder supplies only Docker with Compose and buildx, make, git, bash, tar and standard Python 3. Call `docker` by name, not by full path, and keep the job's `PATH`: a wrapper there labels containers so that cancel can find them.
 3. **`cib.toml` declares what a job needs.** Start from `cib.toml.example`. Split a large gate into several jobs, each with its own `[jobs.<name>]`: small ones find room sooner, run on several builders at once and are repeated alone. The gate passes only if every job passes for the same `files`. Each must work without output from another.
 4. **No access to private remotes from a job.** Fetch before you submit. Branches, tags and remote refs are sent with the files; credentials and SSH keys never are.
-5. **No clashes.** No fixed ports, container names, image names or Compose project names. `COMPOSE_PROJECT_NAME` and `CIB_ATTEMPT` are set for each job; use them. `docker compose -p <fixed name>` is refused. For a second Compose project, use `-p "$COMPOSE_PROJECT_NAME-<name>"`; it is cleaned up as well.
+5. **No clashes.** Other jobs, also of your own project, run on the same builder. No fixed ports, container names, image names, Compose project names or paths outside the checkout, such as in `/tmp` or the home folder. `COMPOSE_PROJECT_NAME` and `CIB_ATTEMPT` are set for each job; use them. `docker compose -p <fixed name>` is refused. For a second Compose project, use `-p "$COMPOSE_PROJECT_NAME-<name>"`; it is cleaned up as well.
 6. **Pin images by registry digest,** not by local image ID.
 7. **Containers write files as the calling user** (`--user "$(id -u):$(id -g)"`), so a workspace can be cleaned.
 
@@ -23,7 +23,7 @@ The command is `cib`, on the computer the balancer runs on. `cib rules` prints t
 
 - The exact files of the checkout: committed, changed and new ones. Ignored files are not sent. Submodules, Git LFS and other content filters are refused.
 - The same commit, branch, staged changes and `git status` as the checkout.
-- Its own workspace per checkout. Ignored build output from earlier jobs is still there, unless a job damaged the workspace's `.git`; `--fresh` deletes it first.
+- Its own workspace for each job of a checkout. Ignored build output from earlier jobs is still there, unless a job damaged the workspace's `.git`; `--fresh` deletes it first.
 - `CIB_CPUS` and `CIB_MEMORY_MB`. Each container gets these limits, also each Compose service, a few seconds after it starts. They hold for one container, not for all together, and not for image builds, so respect them there yourself.
 
 Anything the job leaves running is stopped when it ends, and reported.
@@ -44,8 +44,9 @@ Exit codes: PASS 0, FAIL 1, wrong usage 2, INFRA 3, CANCELLED 4, STILL RUNNING 5
 
 ## Scheduling
 
-- Projects take turns, oldest job first. One job per project runs on a builder at a time.
-- No job starts unless its request leaves spare room on the builder: 1 CPU, 4 GB of memory and 15% of its disk. A job that uses more than it asked for eats into that room. Work started outside the balancer uses up the same room.
+- First come, first served. While a job waits for room, no later job starts on a builder where it could run. A later job goes first only where the earlier one cannot start anyway, for example because its project already runs as many jobs there as it may. Each `quiet` job keeps only one builder free.
+- A builder runs one job per project at a time, unless its owner allows more with `jobs_per_project`. Each job of a checkout has its own workspace there, but they share the rest of the builder (rule 5).
+- No job starts unless its request leaves spare room on the builder: 1 CPU, 4 GB of memory and 15% of its disk. A job that uses more than it asked for eats into that room. Work started outside the balancer uses up the same room; only its first half CPU is not counted, if it takes no more than that.
 - `cpus` and `memory_mb` are reserved for the whole job. Ask for what it needs: a larger request waits longer.
 - If memory still runs low, the newest job is stopped and ends as `INFRA`.
 - `quiet = true` is for jobs that measure time. They wait up to 30 minutes for a builder without other work. If something disturbs the run, the result says `NOISY`.

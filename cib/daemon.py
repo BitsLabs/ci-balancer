@@ -55,7 +55,7 @@ class Builders:
         s = self.settings
         load = self.load if now - self.measured < STALE else None
         return Host(self.name, cpus, memory, frozenset(() if self.missing else s["projects"]), self.online, load,
-                    s["spare_cpus"], s["spare_memory_mb"], s["spare_disk_percent"] / 100, drained or self.missing)
+                    s["spare_cpus"], s["spare_memory_mb"], s["spare_disk_percent"] / 100, drained or self.missing, s["jobs_per_project"])
 
 
 class Daemon:
@@ -324,7 +324,7 @@ class Daemon:
         while True:
             with self.changed:
                 hosts, running, now = self.view()
-                choice = choose([as_job(j) for j in self.store.queued()], hosts, running, self.store.last_start(), now)
+                choice = choose([as_job(j) for j in self.store.queued()], hosts, running, now)
                 if not choice:
                     return
                 job, where = choice
@@ -353,9 +353,9 @@ class Daemon:
         except (OSError, ValueError) as e:
             with self.lock:
                 return self.end(job, "infra", None, "the saved snapshot is unreadable: %s" % e)
-        who = b.who(attempt, job["project"], snap)
+        who = b.who(attempt, job["project"], snap, job["name"])
         try:
-            retry(lambda: b.prepare(attempt, job["project"], snap, job["fresh"]), attempts=2)
+            retry(lambda: b.prepare(attempt, job["project"], snap, job["fresh"], job["name"]), attempts=2)
             now = self.locked(self.store.get, job["id"])
             if now["cancel"] or (now["state"], now["attempt"]) != ("launching", attempt):
                 raise BuilderError("cancelled", "no longer wanted")  # cancelled, or the builder was removed
@@ -641,4 +641,5 @@ class Daemon:
 
 
 def as_job(j):
-    return Job(j["id"], j["project"], j["cpus"], j["memory_mb"], j["submitted"], j["hosts"] and tuple(j["hosts"]), j["quiet"])
+    return Job(j["id"], j["project"], j["cpus"], j["memory_mb"], j["submitted"], j["hosts"] and tuple(j["hosts"]), j["quiet"],
+               (j["checkout"], j["name"]))

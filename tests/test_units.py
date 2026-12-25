@@ -65,14 +65,17 @@ class FakeBuilder:
         if name in self.fail:
             raise self.fail[name]
 
-    def who(self, attempt, project, snapshot):
-        return {"attempt": attempt, "project": project}
+    def who(self, attempt, project, snapshot, job):
+        return {"attempt": attempt, "project": project, "job": job}
 
-    def prepare(self, attempt, project, snapshot, fresh):
-        self._do("prepare", project, fresh)
+    def prepare(self, attempt, project, snapshot, fresh, job):
+        self._do("prepare", project, fresh, job)
+        self.prepared = job
 
     def launch(self, who, snapshot, *args):
         self._do("launch", *args)
+        if who["job"] != self.prepared:
+            raise BuilderError("workspace", "it was not prepared")  # as a real builder would
 
     def abandon(self, who):
         self._do("abandon")
@@ -205,10 +208,10 @@ class CommandLineParts(Folder):
     def test_settings_reach_the_builder(self):
         write(self.repo, "cib.toml", 'project = "p"\n[jobs.x]\ncommand = "run me"\nsetup = "get it"\ncpus = 3\nmemory_mb = 777\ntimeout_minutes = 2\n')
         self.assertEqual(self.cib("run", "--host", "h", "--fresh", "--max", "4", "x")[0], 0)
-        self.assertEqual(self.b.calls, [("prepare", "p", True), ("launch", "run me", 3, 777, 120, "get it"), ("wait", 240.0)])
+        self.assertEqual(self.b.calls, [("prepare", "p", True, "x"), ("launch", "run me", 3, 777, 120, "get it"), ("wait", 240.0)])
         self.b.calls.clear()
         self.cib("run", "--host", "h", "x")
-        self.assertEqual(self.b.calls[0], ("prepare", "p", False))
+        self.assertEqual(self.b.calls[0], ("prepare", "p", False, "x"))
 
     def test_host_file_decides_where_files_go(self):
         made = []
@@ -294,21 +297,22 @@ class Config(Folder):
 class Hosts(Folder):
     def test_settings_and_defaults(self):
         write(self.dir, "hosts/one.toml", 'ssh = "local"\nroot = "/srv/cib"\nspare_cpus = 3\n'
-                                          'spare_memory_mb = 9000\nspare_disk_percent = 20\nprojects = ["p"]\n')
+                                          'spare_memory_mb = 9000\nspare_disk_percent = 20\nprojects = ["p"]\njobs_per_project = 3\n')
         write(self.dir, "hosts/two.toml", "")
         write(self.dir, "hosts/notes.txt", "not a host")
         got = config.load_hosts(self.dir + "/hosts")
         self.assertEqual(got, {
             "one": {"ssh": "local", "root": "/srv/cib", "spare_cpus": 3, "spare_memory_mb": 9000, "spare_disk_percent": 20,
-                    "projects": ["p"]},
+                    "projects": ["p"], "jobs_per_project": 3},
             "two": {"ssh": "two", "root": ".cib", "spare_cpus": 1, "spare_memory_mb": 4096, "spare_disk_percent": 15,
-                    "projects": []}})
+                    "projects": [], "jobs_per_project": 1}})
         self.assertEqual(config.load_hosts(self.dir + "/none"), {})
 
     def test_mistakes_are_named(self):
         for text, message in (("x = 1", "unknown settings.*x"), ('projects = "p"', "projects"), ("root = 3", "root"), ('root = ""', "root"),
                               ('root = "/srv/../etc"', "root"), ('root = "/"', "root"), ('ssh = "-oProxyCommand=x"', "ssh"),
-                              ("spare_cpus = -1", "spare_cpus"), ("spare_disk_percent = 101", "spare_disk_percent"),
+                              ("spare_cpus = -1", "spare_cpus"), ("jobs_per_project = 0", "jobs_per_project"),
+                              ("jobs_per_project = 1.5", "jobs_per_project"), ("jobs_per_project = true", "jobs_per_project"), ("spare_disk_percent = 101", "spare_disk_percent"),
                               ("spare_memory_mb = true", "spare_memory_mb"), ("not toml", "h.toml")):
             write(self.dir, "hosts/h.toml", text)
             with self.assertRaisesRegex(config.ConfigError, message, msg=text):
@@ -649,6 +653,7 @@ class AgentParts(Folder):
         super().setUp()
         self.m = load_agent()
         self.agent = self.m.Agent(self.dir + "/cib")
+        self.id = new_attempt()  # cleaning up stops every process with this ID, also those of a test running beside this one
 
     def finished(self, attempt, **result):
         os.makedirs(self.agent.job(attempt))
@@ -675,7 +680,7 @@ class AgentParts(Folder):
 
     def test_waiting_for_a_workspace_ends(self):
         self.m.LOCK_WAIT = 0.3
-        who = {"attempt": "a1", "project": "proj", "workspace": "w", "remotes": {}}
+        who = {"attempt": self.id, "project": "proj", "workspace": "w", "remotes": {}}
         self.agent.op_prepare(who)
         with open(self.agent.ws(who)[0] + "/lock") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -715,17 +720,17 @@ class AgentParts(Folder):
         self.assertEqual(sorted(cleaned), ["composed", "done", "two", "x-1"])
 
     def test_job_that_ends_during_a_status_check_is_not_lost(self):
-        self.finished("a1", state="passed", clean=True)
+        self.finished(self.id, state="passed", clean=True)
         real, looks = self.m.read_json, []
 
         def slow(path):
             looks.append(path)
             return None if len(looks) == 1 else real(path)
         with mock.patch.object(self.m, "read_json", slow):
-            self.assertEqual(self.agent.state("a1")["state"], "passed")
+            self.assertEqual(self.agent.state(self.id)["state"], "passed")
 
     def test_one_quiet_look_is_not_enough(self):
-        cleaner = self.m.Cleaner("a1")
+        cleaner = self.m.Cleaner(self.id)
         cleaner.docker_ok = "docker"
         looks = iter([["x"], [], ["late"]])
         removed = []
@@ -736,13 +741,13 @@ class AgentParts(Folder):
     def test_sweep_trouble_does_not_stop_the_next_job(self):
         def broken(*_):
             raise OSError("no docker")
-        who = {"attempt": "a1", "project": "proj", "workspace": "w", "remotes": {}}
+        who = {"attempt": self.id, "project": "proj", "workspace": "w", "remotes": {}}
         with mock.patch.object(self.m.Cleaner, "docker", broken), \
                 mock.patch.object(self.m.shutil, "which", lambda *_, **kw: "docker"):
             self.assertTrue(self.agent.op_prepare(who)["path"])
 
     def test_links_in_the_repository_folder_are_not_followed(self):
-        who = {"attempt": "a1", "project": "proj", "workspace": "w", "remotes": {}}
+        who = {"attempt": self.id, "project": "proj", "workspace": "w", "remotes": {}}
         dot = self.agent.op_prepare(who)["path"] + "/.git"
         outside = self.dir + "/outside"
         write(outside, "objects/keep", "x")
@@ -767,29 +772,29 @@ class AgentParts(Folder):
         self.assertEqual([os.stat(p).st_mode & 0o777 for p in (outside, top + "/a/b", top + "/a")], [0o500, 0o700, 0o700])
 
     def test_cancel_of_a_lost_job_frees_the_workspace_only_when_clean(self):
-        who = {"attempt": "a1", "project": "proj", "workspace": "w"}
+        who = {"attempt": self.id, "project": "proj", "workspace": "w"}
         self.agent.op_prepare(dict(who, remotes={}))
-        self.finished("a1")
-        write(self.agent.job("a1"), "spec.json", json.dumps(who))
+        self.finished(self.id)
+        write(self.agent.job(self.id), "spec.json", json.dumps(who))
         base = self.agent.ws(who)[0]
-        for clean, holder in ((False, "a1"), (True, None)):
+        for clean, holder in ((False, self.id), (True, None)):
             with mock.patch.object(self.m.Cleaner, "run", lambda *_: ([], clean)):
-                state = self.agent.op_cancel({"attempt": "a1"})
+                state = self.agent.op_cancel({"attempt": self.id})
             self.assertEqual((state["clean"], self.agent.holder(base)), (clean, holder))
 
     def test_only_one_cancel_cleans_up(self):
-        self.finished("a1", state="passed", clean=False)
-        write(self.agent.job("a1"), "spec.json", "{}")
-        with open(self.agent.job("a1") + "/lock") as f, \
+        self.finished(self.id, state="passed", clean=False)
+        write(self.agent.job(self.id), "spec.json", "{}")
+        with open(self.agent.job(self.id) + "/lock") as f, \
                 mock.patch.object(self.m.Cleaner, "run", side_effect=AssertionError("cleaned twice")):
             fcntl.flock(f, fcntl.LOCK_EX)
             self.m.signal.alarm(30)  # waiting for the lock would never end
             self.addCleanup(self.m.signal.alarm, 0)
-            self.assertFalse(self.agent.op_cancel({"attempt": "a1"})["clean"])
+            self.assertFalse(self.agent.op_cancel({"attempt": self.id})["clean"])
 
     def looks(self, *found, cleaner=None):
         """What stop() removes when docker ps answers like this in turn, and then finds nothing."""
-        cleaner = cleaner or self.m.Cleaner("a1")
+        cleaner = cleaner or self.m.Cleaner(self.id)
         cleaner.docker_ok = "docker"
         left = list(found)
 
@@ -811,7 +816,7 @@ class AgentParts(Folder):
         self.m.CREATE_WAIT, self.m.LATE_WATCH = -1, 4
         client = subprocess.Popen(["sleep", "60"])
         self.addCleanup(client.kill)
-        cleaner = self.m.Cleaner("a1")
+        cleaner = self.m.Cleaner(self.id)
         with mock.patch.object(cleaner, "processes", lambda: set() if client.poll() is not None else {client.pid}), \
                 mock.patch.object(cleaner, "creates", lambda pid: True):
             self.assertEqual(self.looks(*[[]] * 5, ["late"], cleaner=cleaner), ({"late"}, True))
@@ -828,13 +833,13 @@ class AgentParts(Folder):
         with mock.patch.object(self.m.time, "sleep"), mock.patch.object(self.m.Cleaner, "stop", lambda *_: (set(), True)), \
                 mock.patch.object(self.m.Cleaner, "processes", lambda _: set()):
             for stuck in ("nothing", "network", "volume", "image"):
-                cleaner = self.m.Cleaner("a1")
+                cleaner = self.m.Cleaner(self.id)
                 cleaner.docker_ok = "docker"
                 with mock.patch.object(cleaner, "docker", docker(stuck)):
                     self.assertEqual(cleaner.run(), ([], stuck == "nothing"), stuck)
 
     def test_container_from_a_compose_image_is_not_the_jobs(self):
-        cleaner = self.m.Cleaner("a1")
+        cleaner = self.m.Cleaner("a1")  # only its list of containers is asked for
 
         def docker(*args):
             if "label=cib.attempt=a1" in args:
@@ -850,19 +855,19 @@ class AgentParts(Folder):
             import importlib.util, sys, os
             spec = importlib.util.spec_from_file_location("agent", %r); m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m); a = m.Agent(%r); who = {"project": "proj", "workspace": "w"}
-            a.op_prepare(dict(who, attempt="a1", remotes={})); base, src = a.ws(who)
-            os.close(a.claim("a1", {}))
+            a.op_prepare(dict(who, attempt=%r, remotes={})); base, src = a.ws(who)
+            os.close(a.claim(%r, {}))
             %s
-            m.Supervisor(a, {"attempt": "a1", "tree": "t", "head": "h", "command": %r, "cpus": 1, "memory_mb": 1,
+            m.Supervisor(a, {"attempt": %r, "tree": "t", "head": "h", "command": %r, "cpus": 1, "memory_mb": 1,
                              "timeout": %r, "setup": %r}, base, src).run()
             print(a.holder(base))
-        """) % (AGENT, self.dir + "/cib", changes, command, timeout, setup)
+        """) % (AGENT, self.dir + "/cib", self.id, self.id, changes, self.id, command, timeout, setup)
         out = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr)
-        return self.agent.state("a1"), out.stdout.strip()
+        return self.agent.state(self.id), out.stdout.strip()
 
     def log(self):
-        with open(self.agent.job("a1") + "/log") as f:
+        with open(self.agent.job(self.id) + "/log") as f:
             return f.read()
 
     def test_setup_runs_first_and_is_tried_again(self):
@@ -908,13 +913,13 @@ class AgentParts(Folder):
         for setup in ("touch %s/cancel; sleep 100", "touch %s/cancel; exit 1"):  # while it runs, and before the next try
             shutil.rmtree(self.dir + "/cib")
             self.agent = self.m.Agent(self.dir + "/cib")
-            state, _ = self.supervise("m.SETUP_PAUSE = 50", "echo job", setup=setup % self.agent.job("a1"))
+            state, _ = self.supervise("m.SETUP_PAUSE = 50", "echo job", setup=setup % self.agent.job(self.id))
             self.assertEqual((state["state"], "job\n" in self.log()), ("cancelled", False))
             self.assertLess(state["finished"] - state["started"], 30)  # it does not wait for the pause to end
 
     def test_workspace_stays_held_after_a_failed_cleanup(self):
         state, holder = self.supervise("m.Cleaner.run = lambda *_: ([], False)", "true")
-        self.assertEqual((state["state"], state["clean"], holder), ("passed", False, "a1"))
+        self.assertEqual((state["state"], state["clean"], holder), ("passed", False, self.id))
 
     def test_slow_cleanup_is_tried_again(self):
         """On a host with an overloaded disk, docker may need more time than one round allows."""

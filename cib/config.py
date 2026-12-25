@@ -75,7 +75,7 @@ def load_hosts(folder):
 
 def load_host(path, name):
     host = {"ssh": name, "root": ".cib", "spare_cpus": 1, "spare_memory_mb": 4096, "spare_disk_percent": 15,
-            "projects": []}
+            "projects": [], "jobs_per_project": 1}
     try:
         with open(path, "rb") as f:
             given = tomllib.load(f)
@@ -93,6 +93,8 @@ def load_host(path, name):
         value = host[key]
         if key in given and (isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= most):
             raise ConfigError("%s in %s must be a number from 0 to %d" % (key, path, most))
+    if type(host["jobs_per_project"]) is not int or host["jobs_per_project"] < 1:
+        raise ConfigError("jobs_per_project in %s must be a whole number from 1" % path)
     if not isinstance(host["projects"], list) or not all(isinstance(p, str) for p in host["projects"]):
         raise ConfigError("projects in %s must be a list of project names" % path)
     return host

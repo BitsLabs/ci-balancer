@@ -3,7 +3,7 @@
 `cib` runs the CI of many projects on a few Linux computers of your own. People and coding agents send it jobs; it queues them, picks a builder with room and reports one clear result.
 
 - **Your checkout as it is.** No commit or push is needed, and the result names exactly the files that were tested.
-- **Fair and careful.** Projects take turns, and every builder keeps some CPU, memory and disk free.
+- **Fair and careful.** First come, first served, and every builder keeps some CPU, memory and disk free.
 - **Honest results.** If the builder or the connection to it fails, the result is `INFRA`, not a pass or a failure of your code. Put downloads into `setup`, and the same holds for them.
 - **Nothing to install on builders** beyond common tools. The balancer itself is plain Python without dependencies.
 - **Restarts are safe.** Jobs go on while the service or the connection is down.
