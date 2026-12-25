@@ -3,6 +3,7 @@ import argparse
 import base64
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import traceback
 
 from . import config, direct
 from .builder import BuilderError, ConnectionLost
-from .client import ServiceError, ask
+from .client import ServiceError, ask, here, plain
 from .direct import finish, minutes
 from .snapshot import SnapshotError
 
@@ -68,6 +69,14 @@ def parser():
     s.add_argument("host", nargs="?", help="only this builder")
     s.add_argument("--hours", type=float, default=24, help="how far back (default 24, at most 336)")
     add_json(s)
+    s = sub.add_parser("tell", help="leave a message for the balancer's maintainer or another checkout")
+    s.add_argument("--to", metavar="FOLDER", help="for the agents of this checkout")
+    s.add_argument("text", help="the message, or - to read it from standard input")
+    s = sub.add_parser("inbox", help="read the messages for this checkout")
+    s.add_argument("--maintainer", action="store_true", help="also those for the balancer's maintainer")
+    s.add_argument("--all", action="store_true", help="also those that were read before")
+    s.add_argument("--wait", type=minutes, default=0, metavar="MINUTES", help="wait this long for one")
+    add_json(s)
     s = sub.add_parser("check", help="look for common breaks of the rules in this project")
     s.add_argument("job", nargs="?", default="ci")
     sub.add_parser("rules", help="print the rules for projects and agents")
@@ -102,6 +111,58 @@ def waiting(job):
         print("  kept: it waits even if nobody asks about it", flush=True)
 
 
+def news(job):
+    """Mention unread messages. A job always comes with their number, so agents need not look for them."""
+    if job.get("messages"):  # an older service does not say
+        print("%d new message%s for %s; read there with: cib inbox" % (
+            job["messages"], "" if job["messages"] == 1 else "s", job["checkout"]), flush=True)
+
+
+def tell(a):
+    if a.text == "-":
+        sys.stdin.reconfigure(errors="replace", newline="")
+    # An empty folder, such as from an unset variable, must stay a mistake.
+    request = dict(folder=here(), to=a.to and os.path.abspath(a.to), text=sys.stdin.read() if a.text == "-" else a.text)
+    try:
+        ask("tell", **request)
+    except ServiceError as e:
+        if getattr(e, "sent", False):
+            raise ServiceError("the balancer went away before it answered; the message may not have arrived")
+        raise
+    print("sent; an answer shows up in: cib inbox")
+    return 0
+
+
+def inbox(a):
+    end, folder = time.monotonic() + a.wait * 60, here()
+    while True:
+        left = end - time.monotonic()
+        found = ask("inbox", patience=60 if a.wait else 0, folder=folder, maintainer=a.maintainer, all=a.all,
+                    seconds=max(0, min(25, left)))
+        new = [m["id"] for m in found if not m["seen"]]
+        if new or left <= 0:
+            break
+    # End quietly when the reader is gone, but not when the service is: writing to it can also cause this signal.
+    before = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    if a.json:
+        print(json.dumps(found))
+    else:
+        for m in found:  # its own text is indented, so that it cannot pass for anything else
+            print("%s from %s; answer with: cib tell --to %s \"...\"" % (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(m["at"])), m["sender"], shlex.quote(m["sender"])))
+            print("\n".join("  " + line for line in plain(m["text"], keep="\n\t").rstrip("\n").split("\n")))
+        if not found:
+            print("no new messages")
+    sys.stdout.flush()
+    signal.signal(signal.SIGPIPE, before)
+    if new:  # only now that they are printed
+        try:
+            ask("read", patience=20, ids=new)
+        except ServiceError:
+            print("cib: these messages may show up again: the balancer did not confirm that they were read", file=sys.stderr)
+    return 0
+
+
 def report(job, as_json=False):
     """Print a job's outcome. The last line is always the result."""
     word = WORDS.get(job["state"], "STILL RUNNING")
@@ -111,6 +172,7 @@ def report(job, as_json=False):
     if word == "STILL RUNNING":
         print(show(job))
         waiting(job)
+        news(job)
         return finish(word, "wait again: cib wait %s" % job["id"])
     if job["log"]:
         with open(job["log"], errors="replace") as f:
@@ -132,11 +194,12 @@ def report(job, as_json=False):
             print("NOTE: the checkout has changed since; this result is for the files that were submitted")
     except ServiceError:
         pass  # for example, the checkout is gone
+    news(job)
     return finish(word)
 
 
 def submit(a):
-    job = ask("submit", checkout=os.getcwd(), job=a.job, commit=a.commit, fresh=a.fresh, host=a.host, keep=a.keep)
+    job = ask("submit", checkout=here(), job=a.job, commit=a.commit, fresh=a.fresh, host=a.host, keep=a.keep)
     if a.json and a.command == "submit":
         print(json.dumps(job))
         return job
@@ -148,6 +211,7 @@ def submit(a):
             flush=True)
         waiting(job)
         if a.command == "submit":
+            news(job)
             print("result: cib wait %s" % job["id"], flush=True)
     return job
 
@@ -303,9 +367,12 @@ def run(a):
         waiting(job)
         if job["reason"]:
             print("  " + job["reason"])
+        news(job)
         return 0
     if a.command == "cancel":
-        print("cancel requested; job is " + ask("cancel", id=a.id)["state"])
+        job = ask("cancel", id=a.id)
+        print("cancel requested; job is " + job["state"])
+        news(job)
         return 0
     if a.command == "log":
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # end quietly when the reader, such as head, has enough
@@ -331,10 +398,17 @@ def run(a):
             sys.stdout.write(f.read())
         return 0
     if a.command == "list":
-        jobs = ask("list", **({"checkout": os.getcwd()} if a.here else {}))
+        jobs = ask("list", **({"checkout": here()} if a.here else {}))
         print(json.dumps(jobs) if a.json else "\n".join(map(show, jobs)) or "no jobs")
+        if a.here and not a.json:
+            try:
+                mine = ask("inbox", folder=here())  # the jobs may be of a checkout around this one
+            except ServiceError:  # an older service, or a folder that cannot have any
+                mine = []
+            if mine:
+                news({"messages": len(mine), "checkout": mine[0]["receiver"]})
         return 0
-    return {"hosts": hosts, "history": history, "host": host, "check": check}[a.command](a)
+    return {"hosts": hosts, "history": history, "host": host, "check": check, "tell": tell, "inbox": inbox}[a.command](a)
 
 
 def main():

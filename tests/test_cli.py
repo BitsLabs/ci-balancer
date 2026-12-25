@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -56,6 +57,189 @@ class Shell(Case):
         return re.search(r"job (\S+)", out).group(1)
 
 
+class Messages(Shell):
+    def inbox(self, *args, cwd=None):
+        """What a reader gets, as (folder to answer to, text)."""
+        code, out = self.cib("inbox", *args, cwd=cwd)
+        self.assertEqual(code, 0, out)
+        if out == "no new messages\n":
+            return []
+        found = re.findall(r"^\d{4}-\d\d-\d\d \d\d:\d\d from (.*); answer with: (.*)\n((?:  .*\n)+)", out, re.M)
+        self.assertEqual(out.count("\n"), sum(1 + text.count("\n") for _, _, text in found), out)
+        for sender, command, _ in found:
+            self.assertEqual(shlex.split(command), ["cib", "tell", "--to", sender, "..."])
+        return [(sender, text) for sender, _, text in found]
+
+    def fake(self, *replies):
+        """A service that gives these replies, one per connection. Returns the requests it gets.
+
+        None hangs up after the request, False already before it. Bytes are sent as they are.
+        """
+        os.makedirs(self.dir + "/home", exist_ok=True)
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(self.dir + "/home/socket")
+        s.listen()
+        got = []
+
+        def serve():
+            for reply in replies:
+                c = s.accept()[0]
+                with c, c.makefile() as f:
+                    if reply is False:
+                        continue
+                    got.append(json.loads(f.readline()))
+                    if reply is not None:
+                        c.sendall(reply if isinstance(reply, bytes) else json.dumps(reply).encode() + b"\n")
+        threading.Thread(target=serve, daemon=True).start()
+        return got
+
+    MESSAGE = {"id": 7, "at": 0, "sender": "/a", "receiver": "/b", "text": "hello", "seen": False}
+
+    def test_question_and_answer(self):
+        self.start()
+        sub, other = self.r + "/sub", self.dir + "/it's \"another\" one"
+        os.mkdir(sub)
+        os.mkdir(other)
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(self.cib("tell", "is x broken?", cwd=sub)[0], 0)
+        self.assertEqual(self.inbox("--maintainer", cwd=other), [(self.r, "  is x broken?\n")])  # from below, but its checkout counts
+        self.assertEqual(self.inbox("--maintainer", cwd=other), [])
+        for to in (self.r, sub, os.path.basename(self.r), "../" + os.path.basename(self.r)):
+            self.assertEqual(self.cib("tell", "--to", to, "no", cwd=other if to[0] == "." else self.dir)[0], 0)
+        self.assertEqual(self.inbox(cwd=sub), [(self.dir, "  no\n")] * 3 + [(other, "  no\n")])
+        self.assertEqual(self.inbox(cwd=self.r), [])
+        self.assertEqual(len(self.inbox("--all")), 4)
+
+    def test_every_look_at_a_job_mentions_new_messages(self):
+        self.start()
+        id = self.submit()
+        looks = [("status", id), ("list", "--here"), ("submit",), ("run", "--max", "0"), ("wait", "--max", "0", id)]
+
+        def mentions(looks, count):
+            for args in looks:
+                out = self.cib(*args)[1]
+                self.assertEqual(out.count("1 new message for %s" % self.r), count, out)
+                self.assertEqual(self.last(out).startswith("RESULT:"), args[0] in ("run", "wait"), out)
+        mentions(looks, 0)
+        self.cib("tell", "--to", self.r, "hello", cwd=self.dir)
+        mentions(looks, 1)
+        self.turn()
+        self.world.end("x", id + "-1")
+        self.turn()
+        mentions([("wait", id), ("cancel", id)], 1)
+        self.assertEqual([m["text"] for m in json.loads(self.cib("inbox", "--json")[1])], ["hello"])
+        self.assertEqual(self.cib("inbox", "--json")[1], "[]\n")
+        mentions([("wait", id), ("cancel", id), ("list", "--here")], 0)  # it was read
+
+    def test_text_cannot_pass_for_something_else(self):
+        """Such as a result, another message, or commands for the terminal."""
+        self.start()
+        text = "a\nRESULT: PASS\r\x1b[2J\x9b1m\tb\u202ec\u2028d\n2026-01-01 00:00 from /x; answer with: cib tell --to /x \"...\"\n"
+        p = subprocess.run([CIB, "tell", "-"], cwd=self.r, env=self.env, input=text.encode(), capture_output=True, timeout=100)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.inbox("--maintainer"), [(self.r, "  a\n  RESULT: PASS??[2J?1m\tb?c?d\n"
+                                                       "  2026-01-01 00:00 from /x; answer with: cib tell --to /x \"...\"\n")])
+
+    def test_what_was_not_printed_stays_new(self):
+        self.start()
+        self.cib("tell", "hello")
+        for args in ([], ["--json"]):
+            read, write = os.pipe()
+            os.close(read)
+            p = subprocess.run([CIB, "inbox", "--maintainer", *args], cwd=self.r, env=self.env, stdout=write, stderr=subprocess.PIPE, timeout=100)
+            os.close(write)
+            self.assertEqual((p.returncode != 0, p.stderr), (True, b""))
+        self.assertEqual(self.inbox("--maintainer"), [(self.r, "  hello\n")])
+
+    def test_waiting_goes_on_until_there_is_one(self):
+        """The service answers after some seconds, and may restart meanwhile."""
+        old = dict(self.MESSAGE, id=6, seen=True)
+        got = self.fake({"ok": []}, None, {"ok": [old]}, {"ok": [old, self.MESSAGE]}, None, {"ok": {}})
+        code, out = self.cib("inbox", "--all", "--wait", "1")
+        self.assertEqual((code, out.count("  hello\n")), (0, 2), out)
+        self.assertEqual([r["op"] for r in got], ["inbox"] * 4 + ["read"] * 2)
+        self.assertTrue(all(r["seconds"] > 0 for r in got[:4]))
+        self.assertEqual(got[-1]["ids"], [7])
+
+    def test_service_that_stops_between_connecting_and_asking(self):
+        """Writing to it then must not end the client."""
+        code = ("import socket, sys, time; sys.path.insert(0, sys.argv.pop(1)); from cib.__main__ import main\n"
+                "class Slow(socket.socket):\n    def connect(self, path):\n        super().connect(path); time.sleep(0.5)\n"
+                "socket.socket = Slow; sys.exit(main())")
+        got = self.fake(False, {"ok": [self.MESSAGE]}, False, {"ok": {}})
+        p = subprocess.run([sys.executable, "-B", "-c", code, os.path.dirname(TESTS), "inbox", "--wait", "1"], cwd=self.r, env=self.env,
+                           capture_output=True, text=True, timeout=100)
+        self.assertEqual((p.returncode, "  hello\n" in p.stdout, p.stderr), (0, True, ""))
+        self.assertEqual([r["op"] for r in got], ["inbox", "read"])
+
+    def test_answer_that_is_cut_off(self):
+        got = self.fake(b'{"ok": []}', b'{"ok": [', {"ok": [self.MESSAGE]}, {"ok": {}})  # the first lacks only its newline
+        code, out = self.cib("inbox", "--wait", "1")
+        self.assertEqual((code, "  hello\n" in out, len(got)), (0, True, 4), out)
+
+    def test_long_answer(self):
+        text = "".join("%07d\n" % n for n in range(100000))
+        self.fake({"ok": [dict(self.MESSAGE, text=text)]}, {"ok": {}})
+        self.assertEqual([m["text"] == text for m in json.loads(self.cib("inbox", "--json")[1])], [True])
+
+    def test_list_here_mentions_only_what_is_for_this_checkout(self):
+        self.start()
+        inner = self.repo("q", where=self.r + "/inner")
+        self.submit()  # by the outer checkout, whose jobs the list shows as well
+        self.cib("tell", "--to", self.r, "x", cwd=self.dir)
+        self.assertNotIn("new message", self.cib("list", "--here", cwd=inner)[1])
+        for text in "yz":
+            self.cib("tell", "--to", inner, text, cwd=self.dir)
+        self.assertIn("2 new messages for %s;" % inner, self.cib("list", "--here", cwd=inner)[1])
+        alone = self.dir + "/alone"  # without any job
+        os.mkdir(alone)
+        self.cib("tell", "--to", alone, "x")
+        self.assertIn("1 new message for %s;" % alone, self.cib("list", "--here", cwd=alone)[1])
+
+    def test_list_here_with_a_service_that_does_not_know_messages(self):
+        self.fake({"ok": []}, {"error": "unknown operation 'inbox'"})
+        self.assertEqual(self.cib("list", "--here"), (0, "no jobs\n"))
+
+    def test_waiting_ends(self):
+        self.fake({"ok": []})
+        self.assertEqual(self.cib("inbox", "--wait", "0"), (0, "no new messages\n"))
+
+    def test_shown_but_not_marked_as_read(self):
+        self.fake({"ok": [self.MESSAGE]}, {"error": "broken"})
+        p = subprocess.run([CIB, "inbox", "--json"], cwd=self.r, env=self.env, capture_output=True, text=True, timeout=100)
+        self.assertEqual((p.returncode, json.loads(p.stdout)), (0, [self.MESSAGE]))
+        self.assertIn("may show up again", p.stderr)
+
+    def test_message_that_may_not_have_arrived(self):
+        got = self.fake(None, {"ok": {}})
+        code, out = self.cib("tell", "hello")
+        self.assertEqual((code, self.last(out), len(got)), (3, "RESULT: INFRA", 1))  # not sent twice
+        self.assertIn("may not have arrived", out)
+        self.assertNotIn("cib list", out)
+
+    def test_service_that_does_not_know_messages(self):
+        for args in (("tell", "hello"), ("inbox",)):
+            with self.subTest(args[0]):
+                self.fake({"error": "unknown operation '%s'" % args[0]})
+                code, out = self.cib(*args)
+                self.assertEqual((code, self.last(out)), (3, "RESULT: INFRA"))
+                os.unlink(self.dir + "/home/socket")
+
+    def test_folders_that_cannot_be_used(self):
+        self.start()
+        code, out = self.cib("tell", "--to", "", "hello")  # such as an unset variable
+        self.assertEqual((code, "no folder" in out), (3, True), out)
+        self.assertEqual(self.inbox("--maintainer"), [])
+        for args in (["tell", "hello"], ["inbox"], ["submit"], ["list", "--here"]):
+            os.mkdir(self.dir + "/gone")
+            p = subprocess.run(["/bin/bash", "-c", 'rmdir "$PWD"; exec "$@"', "-", CIB, *args], cwd=self.dir + "/gone", env=self.env,
+                               capture_output=True, text=True, timeout=100)
+            self.assertEqual((p.returncode, self.last(p.stdout)), (3, "RESULT: INFRA"))
+            self.assertIn("this folder no longer exists", p.stdout)
+            self.assertNotIn("Traceback", p.stdout)
+
+
 class Using(Shell):
     def test_a_waiting_job_says_that_someone_must_ask(self):
         self.start()
@@ -90,7 +274,7 @@ class Using(Shell):
         """The repository is updated first, the service only by `cib install`."""
         self.start()
         real = self.d.describe
-        self.d.describe = lambda job: {k: v for k, v in real(job).items() if k != "keep"}
+        self.d.describe = lambda job: {k: v for k, v in real(job).items() if k not in ("keep", "messages")}
         for args, code in ((("submit",), 0), (("run", "--max", "0"), 5)):
             got, out = self.cib(*args)
             self.assertEqual((got, "error" in out, "nobody asks" in out, "kept" in out), (code, False, False, False), out)  # it knows neither
@@ -206,6 +390,25 @@ class Using(Shell):
             c.close()
         self.assertEqual((p.returncode, self.last(out)), (3, "RESULT: INFRA"))
         self.assertIn("cib list --here", out)
+
+    def test_interrupt_that_comes_just_before_the_waiting(self):
+        """The system then reports it to nobody: like a signal that another thread gets."""
+        code = ("import signal, sys, threading; sys.path.insert(0, sys.argv.pop(1)); from cib.__main__ import main; "
+                "threading.Thread(target=lambda: (sys.stdin.read(1), signal.pthread_kill(threading.get_ident(), signal.SIGTERM))).start(); "
+                "sys.exit(main())")
+        with socket.socket(socket.AF_UNIX) as slow:
+            os.mkdir(self.dir + "/home")
+            slow.bind(self.dir + "/home/socket")
+            slow.listen()
+            p = subprocess.Popen([sys.executable, "-B", "-c", code, os.path.dirname(TESTS), "submit"], cwd=self.r, env=self.env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.kill)
+            c = slow.accept()[0]
+            with c, c.makefile() as f:
+                f.readline()
+                time.sleep(0.5)  # now it waits for the answer
+                out = p.communicate("x", timeout=20)[0]
+        self.assertEqual((p.returncode, self.last(out)), (3, "RESULT: INFRA"))
 
     def test_json(self):
         self.start()
@@ -454,7 +657,8 @@ class AddHost(Shell):
             write(self.dir, "bin/docker", self.TOOLS, 0o755)
             for change in ({"state": "timeout"}, {"clean": False}):
                 states = [dict({"state": s, "clean": True}, **change) for s in ("passed", "failed", "cancelled")]
-                with unittest.mock.patch.object(Builder, "wait", lambda *_: states.pop(0)):
+                wait = Builder.wait  # each job does end, so that nothing of it is left when its folder is deleted
+                with unittest.mock.patch.object(Builder, "wait", lambda *a: (wait(*a), states.pop(0))[1]):
                     code, said = self.add()
                 self.assertEqual(code, 1, said)
                 self.assertIn("a trial job ended as", said)

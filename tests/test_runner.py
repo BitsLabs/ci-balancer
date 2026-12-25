@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import resource
 import shlex
 import shutil
 import subprocess
@@ -24,6 +25,27 @@ HOST = os.environ.get("CIB_TEST_HOST", "local")
 IMAGE = os.environ.get("CIB_TEST_IMAGE")
 GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def load_agent():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cib/remote/agent.py")
+    spec = importlib.util.spec_from_file_location("agent", path)
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    return agent
+
+
+def markable_attempt():
+    """An attempt whose processes can be marked with its number, also when the tests run as a job themselves.
+
+    That job has marked them with its own number, and a program can only lower it.
+    """
+    agent = load_agent()
+    most = resource.getrlimit(agent.RLIMIT_LOCKS)[1]
+    while True:
+        attempt = new_attempt()
+        if most == resource.RLIM_INFINITY or int(agent.attempt_number(attempt)) <= most:
+            return attempt
 
 
 def git(cwd, *args):
@@ -77,7 +99,7 @@ class Case(unittest.TestCase):
 
     def attempt(self):
         """A new attempt that is stopped at the end, whatever happens."""
-        a = new_attempt()
+        a = markable_attempt()
         self.attempts.append(a)
         return a
 
@@ -808,10 +830,7 @@ esac
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.dir = t.name
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cib/remote/agent.py")
-        spec = importlib.util.spec_from_file_location("agent", path)
-        self.agent = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.agent)
+        self.agent = load_agent()
 
     def start(self, delay, before=()):
         attempt = new_attempt()  # cleaning up stops every process with this ID
@@ -876,7 +895,7 @@ esac
             self.assertEqual(self.agent.creates_containers(words.split()), spared, words)
 
     def test_process_with_hidden_environment_is_found(self):
-        attempt = new_attempt()
+        attempt = markable_attempt()
         number = self.agent.attempt_number(attempt)
         code = ("import ctypes,resource,time; resource.setrlimit(10,(%s,)*2); ctypes.CDLL(None).prctl(4,0,0,0,0);"
                 "print(1,flush=True); time.sleep(60)" % number)

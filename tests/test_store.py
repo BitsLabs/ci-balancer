@@ -49,10 +49,12 @@ class Saving(StoreCase):
         self.add()
         for column in ("setup", "keep"):
             self.s.db.execute("ALTER TABLE jobs DROP COLUMN " + column)
+        self.s.db.execute("DROP TABLE messages")
         self.s.close()
         self.s = self.open()
         self.assertEqual([self.s.get("j1")[k] for k in ("state", "setup", "keep")], ["queued", "", False])
         self.assertEqual(self.add("j2"), ("j1", False))
+        self.assertEqual(self.s.messages([""]), [])
 
     def test_file_is_private(self):
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)

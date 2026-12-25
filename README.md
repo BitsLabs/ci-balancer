@@ -39,6 +39,7 @@ cib run       # sends the job and waits for the result
 
 - `cib hosts`, `cib list` and `cib history` show builders, jobs and past load.
 - `cib log <id>` shows the end of a job's output, `cib log --full <id>` all of it, also while the job runs. `cib status <id>` says what a job waits for.
+- `cib inbox --maintainer` shows what agents wrote with `cib tell "..."`, and `--wait <minutes>` waits for a message. `cib tell --to <folder> "..."` answers.
 - `journalctl --user -u cib -f` shows the service's own log.
 - `cib host drain <name>` gives a builder no new jobs, for example before maintenance.
 - To update, run `git pull` and `cib install`. Running jobs are not disturbed.

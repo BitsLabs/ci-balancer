@@ -5,7 +5,7 @@ This repository holds the service that runs CI for other projects. Rules for tho
 ## Every code change
 
 1. **Write the test first.** Run it and see it fail for the expected reason. Then write the least code that makes it pass, and tidy up with all tests green. A bug fix starts with a test that reproduces the bug.
-2. **Run the whole suite.** `tests/run.py` on this host, and on a real builder with `CIB_TEST_HOST` and `CIB_TEST_IMAGE` set when the runner, wrapper or SSH code changes. Fix every failure. Report skipped tests.
+2. **Run the whole suite.** `cib run` runs every test that needs neither SSH nor Docker; its last line must be `RESULT: PASS`. The others need `tests/run.py` on this host, with `CIB_TEST_HOST` and `CIB_TEST_IMAGE` naming a real builder. Run them before every release and when the runner, wrapper or SSH code changes, but not while a timing job runs here (`cib hosts`, `cib status <id>`). Fix every failure. Report skipped tests.
 3. **Get a code review before committing.** A reviewer who did not write the change reads the full diff. The review covers the tests as well as the code:
    - Every rule in `RULES.md`, every promise in a comment and every error path has a test, or the missing test is a finding.
    - Each test fails when the behaviour it covers is broken. The reviewer proves this by breaking the code in a separate copy and running the test.

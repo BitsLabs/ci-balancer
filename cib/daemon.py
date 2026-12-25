@@ -19,6 +19,7 @@ import traceback
 
 from . import config
 from .builder import FINISHED, Builder, BuilderError, ConnectionLost, new_attempt, retry
+from .client import plain
 from .schedule import Host, Job, Load, choose, explain, is_quiet, never_fits
 from .snapshot import Frozen, Snapshot, SnapshotError
 from .store import ENDED, Store, WrongState
@@ -30,6 +31,8 @@ UNCLEAN_AFTER = 300    # seconds to keep trying to clean up after a job
 STALE = 90             # seconds after which a measured load says nothing any more
 MAX_TRIES = 3          # starts of a job that never began to run
 KEEP_DAYS = 14
+LONGEST = 10000  # characters in a message
+MAINTAINER = ""  # as the receiver of a message
 UNWANTED = 7200        # seconds without a question about a waiting job until it is cancelled
 ASLEEP = 60            # seconds between two rounds after which nobody could have asked meanwhile
 SLOT = 300             # seconds of measured load that are kept as one average
@@ -411,11 +414,10 @@ class Daemon:
 
     def op_submit(self, r):
         cwd, name, commit = r["checkout"], r.get("job") or "ci", r.get("commit")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, env=env, capture_output=True, text=True)
-        if top.returncode:
+        root = checkout(cwd)
+        if not root:
             raise Problem("not inside a git repository")
-        root = top.stdout.rstrip("\n")
+        check_name(root, kinds=("Cc", "Cs"))  # invisible ones, such as in emoji, do no harm here
         project, spec, allow = config.load(root, name, commit)
         wanted = [r["host"]] if r.get("host") else spec["hosts"]
         for host in wanted or ():
@@ -450,6 +452,7 @@ class Daemon:
     def describe(self, job):
         job = dict(job, log=self.log_path(job["id"]) if os.path.exists(self.log_path(job["id"])) else None, waiting=[])
         with self.lock:
+            job["messages"] = len(self.store.messages([job["checkout"]]))
             if job["host"] in self.hosts:
                 h = self.hosts[job["host"]]
                 job["builder_log"] = "%s:%s/jobs/%s/log" % (h.name, os.path.join("~", h.settings["root"]), job["attempt"])
@@ -517,6 +520,35 @@ class Daemon:
         job = self.find(r)
         with Snapshot(job["checkout"], scratch=self.home + "/tmp", check=False) as snap:
             return snap.tree == job["tree"]
+
+    def op_tell(self, r):
+        """Leave a message for the agents of a checkout, or for the balancer's maintainer."""
+        text = r["text"].encode(errors="replace").decode()
+        if not text.strip():
+            raise Problem("the message is empty")
+        if len(text) > LONGEST:
+            raise Problem("a message can have at most %d characters; name a file instead" % LONGEST)
+        sender, receiver = place(r["folder"]), place(r["to"]) if r.get("to") is not None else MAINTAINER
+        with self.changed:
+            self.store.tell(self.now(), sender, receiver, text)
+            self.changed.notify_all()
+        return {}
+
+    def op_inbox(self, r):
+        """Messages for a folder. They stay new until op_read. With seconds, wait that long for one."""
+        receivers = [place(r["folder"])] + ([MAINTAINER] if r.get("maintainer") else [])
+        end = time.monotonic() + min(float(r.get("seconds", 0)), 60)
+        with self.changed:
+            while True:
+                found = self.store.messages(receivers, bool(r.get("all")))
+                left = end - time.monotonic()
+                if left <= 0 or not all(m["seen"] for m in found):
+                    return found
+                self.changed.wait(left)
+
+    def op_read(self, r):
+        self.locked(self.store.seen, r["ids"])
+        return {}
 
     def op_hosts(self, r):
         with self.lock:
@@ -664,6 +696,31 @@ class Daemon:
         threading.Thread(target=self.work, daemon=True).start()
         log("ready")
         server.serve_forever()
+
+
+def checkout(folder):
+    """The top folder of the checkout that this folder is in, or None."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=folder, env=env, capture_output=True)
+    return None if top.returncode else os.fsdecode(top.stdout[:-1])  # the name itself may end in a newline
+
+
+def place(folder):
+    """Where messages for this folder go: its checkout, or the folder itself outside of one."""
+    if not os.path.isdir(folder):
+        raise Problem("there is no folder %r" % folder)
+    try:
+        path = checkout(folder) or os.path.realpath(folder)
+    except OSError as e:
+        raise Problem("cannot use the folder %r: %s" % (folder, e.strerror))
+    check_name(path)
+    return path
+
+
+def check_name(path, **kinds):
+    """Refuse what cannot be printed as it is, or given back to a command."""
+    if plain(path, **kinds) != path:
+        raise Problem("this does not work for a folder with such characters in its name: %r" % path)
 
 
 def as_job(j):

@@ -1,8 +1,10 @@
 """Sends one request to the service and returns its answer."""
 import json
 import os
+import select
 import socket
 import time
+import unicodedata
 
 from . import config
 
@@ -42,18 +44,37 @@ def ask_once(op, request):
             raise e
         try:
             s.sendall(json.dumps(dict(request, v=VERSION, op=op)).encode() + b"\n")
-            with s.makefile() as f:
-                line = f.readline()
+            line = b""
+            while not line.endswith(b"\n"):
+                # Look up every second: a signal that comes just before a wait is only noticed after it.
+                if select.select([s], [], [], 1)[0]:
+                    piece = s.recv(1 << 16)
+                    if not piece:
+                        break
+                    line += piece
         except OSError:
-            line = ""
-    if not line:
+            line = b""
+    if not line.endswith(b"\n"):
         e = ServiceError("the balancer went away before it answered; look with: cib list --here")
-        e.gone = True
+        e.gone = e.sent = True
         raise e
     reply = json.loads(line)
     if "error" in reply:
         raise ServiceError(reply["error"])
     return reply["ok"]
+
+
+def here():
+    """The current folder."""
+    try:
+        return os.getcwd()
+    except FileNotFoundError:
+        raise ServiceError("this folder no longer exists")
+
+
+def plain(text, keep="", kinds=("Cc", "Cf", "Cs", "Zl", "Zp")):
+    """Without anything that controls a terminal, hides, or starts a line unseen."""
+    return "".join("?" if c not in keep and unicodedata.category(c) in kinds else c for c in text)
 
 
 def blocked(path):

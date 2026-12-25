@@ -1,0 +1,10 @@
+# The balancer's own tests, except those that need SSH or Docker: see tests/run.py.
+# Not an example for other projects. Unlike RULES.md 1 and 2 ask, it runs no make and no container:
+# the balancer needs nothing but Python and git, and must work directly on every builder.
+project = "ci-balancer"
+
+[jobs.ci]
+command = "python3 -B tests/run.py"
+cpus = 4
+memory_mb = 2048
+timeout_minutes = 20

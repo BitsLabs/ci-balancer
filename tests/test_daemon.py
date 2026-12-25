@@ -164,6 +164,111 @@ class Case(unittest.TestCase):
         return self.job(id)["state"]
 
 
+class Messages(Case):
+    def setUp(self):
+        super().setUp()
+        self.host("x")
+        self.daemon()
+        self.r = self.repo()
+
+    def inbox(self, folder=None, **r):
+        return self.ask("inbox", folder=folder or self.r, **r)
+
+    def test_question_and_answer(self):
+        id = self.submit(self.r)
+        self.ask("tell", folder=self.r, text="is x broken?")
+        self.assertEqual(self.inbox(), [])  # it is for the maintainer, not for the one who wrote it
+        got = self.inbox(self.dir, maintainer=True)
+        self.assertEqual([(m["sender"], m["text"], m["at"]) for m in got], [(self.r, "is x broken?", self.time)])
+        self.assertEqual(self.job(id)["messages"], 0)
+        self.ask("tell", folder=self.dir, to=self.r, text="no")
+        self.assertEqual(self.job(id)["messages"], 1)
+        self.assertEqual([(m["sender"], m["text"]) for m in self.inbox()], [(self.dir, "no")])
+        self.assertEqual(self.inbox(self.dir), [])
+
+    def test_the_maintainer_also_gets_what_is_sent_to_the_folder(self):
+        self.ask("tell", folder=self.r, to=self.dir, text="thanks")
+        self.assertEqual([m["text"] for m in self.inbox(self.dir, maintainer=True)], ["thanks"])
+
+    def test_a_message_is_new_until_it_was_read(self):
+        for text in ("one", "two"):
+            self.ask("tell", folder=self.dir, to=self.r, text=text)
+        first = self.inbox()
+        self.assertEqual([m["text"] for m in self.inbox()], ["one", "two"])  # whoever asked may never have got them
+        self.ask("read", ids=[first[0]["id"]])
+        self.assertEqual([m["text"] for m in self.inbox()], ["two"])
+        self.assertEqual([m["text"] for m in self.inbox(all=True)], ["one", "two"])
+        self.restart()
+        self.assertEqual([m["text"] for m in self.inbox()], ["two"])
+
+    def test_who_waits_gets_it_at_once(self):
+        self.ask("tell", folder=self.r, text="old")
+        self.ask("read", ids=[m["id"] for m in self.inbox(maintainer=True)])
+        waits, answers, real = threading.Event(), [], self.d.changed.wait
+        self.d.changed.wait = lambda seconds: (waits.set(), real(seconds))
+        waiter = threading.Thread(target=lambda: answers.append(self.inbox(self.dir, maintainer=True, all=True, seconds=60)))
+        waiter.start()
+        self.assertTrue(waits.wait(20))
+        self.ask("tell", folder=self.r, text="hello")
+        waiter.join(20)
+        self.assertEqual([[m["text"] for m in a] for a in answers], [["old", "hello"]])
+        self.assertEqual(self.inbox(seconds=0.1), [])
+
+    def test_mistakes(self):
+        for r, words in ((dict(text=" \n"), "empty"), (dict(text="x" * 10001), "10000"),
+                         (dict(text="x", to=self.dir + "/nowhere"), "no folder"), (dict(text="x", to=""), "no folder"),
+                         (dict(text="x", to=self.r + "/cib.toml"), "no folder")):
+            with self.assertRaisesRegex(Problem, words):
+                self.ask("tell", folder=self.r, **r)
+        self.assertEqual(self.inbox(self.dir, maintainer=True), [])
+        self.ask("tell", folder=self.r, text="x" * 10000)
+        self.assertEqual(len(self.inbox(self.dir, maintainer=True)[0]["text"]), 10000)
+
+    def test_folder_names_that_cannot_be_shown(self):
+        """An answer could not be addressed, or the name would pass for other output."""
+        os.mkdir(self.dir + "/e")
+        for name in ("e\n", "e\nRESULT: PASS", "e\r", "e\x1b[2J", "e\udcff"):
+            for repo in (False, True):
+                with self.subTest(name, repo=repo):
+                    folder = self.dir + "/" + name
+                    os.makedirs(folder, exist_ok=True)
+                    if repo:
+                        git(folder, "init", "-q")
+                    with self.assertRaisesRegex(Problem, "in its name"):
+                        self.ask("tell", folder=folder, text="x")
+                    with self.assertRaisesRegex(Problem, "in its name"):
+                        self.ask("tell", folder=self.r, to=folder, text="x")
+                    with self.assertRaisesRegex(Problem, "in its name" if repo else "not inside a git"):
+                        self.submit(folder)
+        self.assertEqual(self.inbox(self.dir + "/e", maintainer=True), [])
+
+    def test_folder_names_with_invisible_characters(self):
+        """Emoji and some languages need them, but in an address they could mislead."""
+        r = self.repo(where="e\u200cf\u202e")
+        self.assertEqual(self.job(self.submit(r))["checkout"], r)
+        for folders in (dict(folder=r), dict(folder=self.r, to=r)):
+            with self.assertRaisesRegex(Problem, "in its name"):
+                self.ask("tell", text="x", **folders)
+
+    def test_folder_that_goes_away(self):
+        with unittest.mock.patch("os.path.isdir", lambda path: True), self.assertRaisesRegex(Problem, "cannot use"):
+            self.ask("tell", folder=self.dir + "/gone", text="x")
+
+    def test_text_that_is_not_unicode(self):
+        self.ask("tell", folder=self.r, text="a\udcffb")
+        self.assertEqual([m["text"] for m in self.inbox(self.dir, maintainer=True)], ["a?b"])
+
+    def test_old_ones_are_deleted(self):
+        self.ask("tell", folder=self.r, text="old")
+        self.time += KEEP_DAYS * 86400 - 1
+        self.ask("tell", folder=self.r, text="new")
+        self.d.tidy()
+        self.assertEqual(len(self.inbox(maintainer=True)), 2)
+        self.time += 2
+        self.d.tidy()
+        self.assertEqual([m["text"] for m in self.inbox(maintainer=True)], ["new"])
+
+
 class Unwanted(Case):
     """Nobody asks about a waiting job any more, for example because the agent that sent it has quit."""
 

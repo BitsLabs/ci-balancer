@@ -22,6 +22,9 @@ TABLE = """CREATE TABLE IF NOT EXISTS jobs (
     reason TEXT, stopped TEXT, noisy INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT 'null',
     setup TEXT NOT NULL DEFAULT '', keep INTEGER NOT NULL DEFAULT 0)"""
 NOTES = ("CREATE TABLE IF NOT EXISTS drained (host TEXT PRIMARY KEY)",
+         # Between agents. Sender and receiver are folders; no receiver means the balancer's maintainer.
+         "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, sender TEXT NOT NULL, "
+         "receiver TEXT NOT NULL, text TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0)",
          # Attempts the balancer gave up on. Their remains must go before the host gets new jobs.
          # Builders with their settings, so that their jobs can be followed when a host file vanishes.
          "CREATE TABLE IF NOT EXISTS known (host TEXT PRIMARY KEY, settings TEXT NOT NULL)",
@@ -144,12 +147,27 @@ class Store:
         self.db.execute("UPDATE jobs SET noisy = 1 WHERE id = ?", (id,))
 
     def forget(self, before):
-        """Delete jobs that ended, and loads measured, before this time. Returns the IDs of the jobs."""
+        """Delete jobs that ended, loads measured and messages sent before this time. Returns the IDs of the jobs."""
+        self.db.execute("DELETE FROM messages WHERE at < ?", (before,))
         self.db.execute("DELETE FROM looks WHERE at < ?", (before,))
         old = [j["id"] for j in self.select("WHERE finished < ?", before)]
         for id in old:
             self.db.execute("DELETE FROM jobs WHERE id = ?", (id,))
         return old
+
+    # ---- messages
+
+    def tell(self, at, sender, receiver, text):
+        self.db.execute("INSERT INTO messages (at, sender, receiver, text) VALUES (?, ?, ?, ?)", (at, sender, receiver, text))
+
+    def messages(self, receivers, seen=False):
+        """Messages for any of these receivers, oldest first; with seen, also those that were read."""
+        return [dict(row, seen=bool(row["seen"])) for row in self.db.execute(
+            "SELECT * FROM messages WHERE receiver IN (%s) AND seen <= ? ORDER BY id" % ", ".join("?" * len(receivers)),
+            (*receivers, seen))]
+
+    def seen(self, ids):
+        self.db.executemany("UPDATE messages SET seen = 1 WHERE id = ?", [(id,) for id in ids])
 
     # ---- hosts
 
