@@ -31,7 +31,7 @@ Anything the job leaves running is stopped when it ends, and reported.
 ## For agents and people
 
 - `cib run` queues the checkout you are in, waits up to 9 minutes and prints the result. `cib submit` only queues it, and `cib wait <id>` waits. `--json` gives the same as data. Do not choose a builder yourself.
-- `cib list --here` finds this checkout's jobs, whichever agent sent them. Sending the same files again while a job is active returns that job.
+- A job does not need whoever sent it. If you quit, it keeps its place and runs, and its result and log are kept for 14 days after it ends. When you come back, or take over from another agent, run `cib list --here` in the checkout first: it finds this checkout's jobs, whichever agent sent them. Then `cib wait <id>` gives the result and `cib log <id>` the log, or `cib log --full <id>` all of it. Before you quit, cancel jobs whose result nobody needs. Sending the same files again while a job is active returns that job.
 - `cib status <id>` says what a queued job waits for. `cib cancel <id>` stops a job. Cancel only your own.
 - Run full CI through `cib`. Quick single tests may stay local. Any other CI the project requires still applies.
 - Do not copy code to a builder with `rsync`, `scp` or `git clone` to run CI there. `cib run` sends the checkout as it is, so no commit is needed, and it checks that the job tests exactly those files. `--commit <commit>` tests a commit instead.
@@ -70,6 +70,7 @@ Exit codes: PASS 0, FAIL 1, wrong usage 2, INFRA 3, CANCELLED 4, STILL RUNNING 5
    ## CI
    Run full CI only with `cib run`. `cib rules` prints the rules.
    The last line is the result. Only `RESULT: PASS` is a pass. On `STILL RUNNING`, run the printed `cib wait` command.
+   Jobs go on when you quit. When you come back, `cib list --here` finds them and `cib log <id>` shows the log.
    `INFRA` says nothing about the code. Never pipe the command, and never start CI on a builder by SSH.
    ```
 
