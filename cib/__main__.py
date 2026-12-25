@@ -98,6 +98,8 @@ def waiting(job):
         print("  waiting for " + line, flush=True)
     if job["state"] == "queued" and job.get("keep") is False:  # an older service does not say
         print("  cancelled if nobody asks about it for 2 hours while it waits; submit it with --keep to prevent that", flush=True)
+    if job["state"] == "queued" and job.get("keep"):
+        print("  kept: it waits even if nobody asks about it", flush=True)
 
 
 def report(job, as_json=False):
@@ -294,8 +296,13 @@ def run(a):
         return wait(a.id, a.max, a.json)
     if a.command == "status":
         job = ask("status", id=a.id)
-        print(json.dumps(job) if a.json else "\n".join([show(job), *("  waiting for " + w for w in job["waiting"]),
-                                                        *(["  " + job["reason"]] if job["reason"] else [])]))
+        if a.json:
+            print(json.dumps(job))
+            return 0
+        print(show(job))
+        waiting(job)
+        if job["reason"]:
+            print("  " + job["reason"])
         return 0
     if a.command == "cancel":
         print("cancel requested; job is " + ask("cancel", id=a.id)["state"])

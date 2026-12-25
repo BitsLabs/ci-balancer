@@ -61,15 +61,30 @@ class Using(Shell):
         self.start()
         self.world.hosts["x"]["load"]["busy_cpus"] = 15
         self.turn()
-        for args in (("submit",), ("run", "--max", "0")):
+        id = self.submit()
+        for args in (("submit",), ("run", "--max", "0"), ("status", id)):
             self.assertIn("cancelled if nobody asks about it for 2 hours", self.cib(*args)[1])
         code, out = self.cib("submit", "--keep")
-        self.assertEqual((code, "nobody asks" in out), (0, False), out)
+        self.assertEqual((code, "kept" in out), (0, True), out)
         self.assertEqual([j["keep"] for j in self.ask("list")], [True])
-        self.assertNotIn("nobody asks", self.cib("wait", "--max", "0", self.ask("list")[0]["id"])[1])
+        id = self.ask("list")[0]["id"]
+        for args in (("submit",), ("status", id), ("wait", "--max", "0", id)):
+            out = self.cib(*args)[1]
+            self.assertEqual(("kept" in out, "nobody asks about it for 2 hours" in out), (True, False), out)
         self.cib("cancel", self.ask("list")[0]["id"])
         self.assertEqual(self.last(self.cib("run", "--keep", "--max", "0")[1]), "RESULT: STILL RUNNING")
         self.assertEqual([j["keep"] for j in self.ask("list")], [True, True])
+        self.world.hosts["x"]["load"]["busy_cpus"] = 0
+        self.turn()
+        id = self.ask("list")[1]["id"]
+        out = self.cib("status", id)[1]
+        self.assertEqual(("running" in out, "kept" in out), (True, False), out)  # it waits no more
+
+    def test_status_gives_the_reason(self):
+        self.start()
+        id = self.submit()
+        self.d.store.move(id, "queued", "infra", self.time, reason="the builder burned down")
+        self.assertIn("the builder burned down", self.cib("status", id)[1])
 
     def test_service_of_the_version_before(self):
         """The repository is updated first, the service only by `cib install`."""
@@ -78,7 +93,7 @@ class Using(Shell):
         self.d.describe = lambda job: {k: v for k, v in real(job).items() if k != "keep"}
         for args, code in ((("submit",), 0), (("run", "--max", "0"), 5)):
             got, out = self.cib(*args)
-            self.assertEqual((got, "error" in out, "nobody asks" in out), (code, False, False), out)  # that one cancels nothing
+            self.assertEqual((got, "error" in out, "nobody asks" in out, "kept" in out), (code, False, False, False), out)  # it knows neither
 
     def test_whole_log(self):
         """The service saves only the end of a log; the builder has all of it."""
