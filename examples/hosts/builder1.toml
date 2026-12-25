@@ -1,0 +1,8 @@
+# Copy to ~/.config/cib/hosts/<name>.toml. "cib host add <name>" writes one after some checks.
+# All settings except projects have a default, shown here.
+# ssh = "builder1"             # SSH alias; the default is the name of this file
+# root = ".cib"                # folder for CI files, in the home folder there
+# spare_cpus = 1               # what jobs never get
+# spare_memory_mb = 4096
+# spare_disk_percent = 15
+projects = ["myproject", "other"]

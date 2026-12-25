@@ -1,0 +1,15 @@
+# Copy to the root of a project as cib.toml.
+project = "myproject"
+
+[jobs.ci]
+command = "make ci"      # must exit nonzero on any failure
+cpus = 4                 # also passed to the job as CIB_CPUS
+memory_mb = 8192         # also passed as CIB_MEMORY_MB
+timeout_minutes = 60
+# setup = "make images"   # downloads what the job needs; see RULES.md, rule 9
+# hosts = ["builder1"]   # only if the job needs a certain builder
+# quiet = true            # only for jobs that measure time
+
+# New files with secret-looking names are refused unless listed here.
+# [snapshot]
+# allow = ["tests/fixtures/example.key"]

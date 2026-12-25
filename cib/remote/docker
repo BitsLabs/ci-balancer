@@ -1,0 +1,94 @@
+#!/usr/bin/python3 -IS
+"""Docker wrapper used only inside balancer jobs.
+
+Adds the job's label and limits, so that cancel can find the job's containers.
+Then runs the real docker with otherwise unchanged arguments.
+"""
+import os
+import sys
+
+GLOBAL_WITH_VALUE = {"-c", "--context", "--config", "-H", "--host", "-l", "--log-level",
+                     "--tlscacert", "--tlscert", "--tlskey"}
+COMPOSE_WITH_VALUE = {"-f", "--file", "--profile", "--env-file", "--project-directory",
+                      "--parallel", "--ansi", "--progress", "--workdir"}
+
+
+def skip_options(args, i, with_value):
+    """Index of the first argument that is not an option."""
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in with_value else 1
+    return i
+
+
+def rewrite(args, env):
+    """Return the new arguments, or raise ValueError when a rule is broken."""
+    label = ["--label", "cib.attempt=" + env["CIB_ATTEMPT"]]
+    i = skip_options(args, 0, GLOBAL_WITH_VALUE)
+    if i >= len(args):
+        return args
+    if args[i] == "compose":
+        return rewrite_compose(args, i + 1, label, env)
+    if args[i] in ("container", "volume", "network") and i + 1 < len(args):
+        group, i = args[i], i + 1
+        if group != "container":
+            return args[:i + 1] + label + args[i + 1:] if args[i] == "create" else args
+    if args[i] == "commit":
+        # The new image must not carry the job's labels into other containers.
+        return args[:i + 1] + ["--change", "LABEL cib.attempt= com.docker.compose.project="] + args[i + 1:]
+    if args[i] not in ("run", "create"):
+        return args
+    # Placed first, so that a limit the project sets itself still wins.
+    limits = []
+    rest = args[i + 1:]
+    if env.get("CIB_CPUS") and not any(a.startswith(("--cpu-quota", "--cpu-period")) for a in rest):
+        limits.append("--cpus=" + env["CIB_CPUS"])
+    if env.get("CIB_MEMORY_MB") and not any(a.startswith("--memory-swap") for a in rest):
+        limits.append("--memory=" + env["CIB_MEMORY_MB"] + "m")
+    return args[:i + 1] + label + limits + rest
+
+
+def is_project_of(attempt, name):
+    """Is this one of the attempt's Compose projects: cib-<attempt>, or that and "-<anything>"?"""
+    return (name + "-").startswith("cib-" + attempt + "-")
+
+
+def rewrite_compose(args, i, label, env):
+    attempt = env["CIB_ATTEMPT"]
+    if not is_project_of(attempt, env.get("COMPOSE_PROJECT_NAME", "")):
+        raise ValueError("COMPOSE_PROJECT_NAME was changed to %r; leave it as the job received it, or only add "
+                         "\"-<name>\" at its end (RULES.md, rule 5)" % env.get("COMPOSE_PROJECT_NAME"))
+    while i < len(args) and args[i].startswith("-"):
+        a, name = args[i], None
+        if a in ("-p", "--project-name"):
+            name, i = (args[i + 1] if i + 1 < len(args) else ""), i + 2
+        elif a.startswith("--project-name="):
+            name, i = a.split("=", 1)[1], i + 1
+        elif a.startswith("-p") and not a.startswith("--"):
+            name, i = a[2:].lstrip("="), i + 1
+        else:
+            i += 2 if a in COMPOSE_WITH_VALUE else 1
+        if name is not None and not is_project_of(attempt, name):
+            raise ValueError("a fixed Compose project name (%r) clashes with other jobs; remove -p and let COMPOSE_PROJECT_NAME "
+                             "apply, or use -p \"$COMPOSE_PROJECT_NAME-<name>\" (RULES.md, rule 5)" % name)
+    if i < len(args) and args[i] == "run":
+        return args[:i + 1] + label + args[i + 1:]
+    return args
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        args = rewrite(sys.argv[1:], os.environ)
+    except ValueError as e:
+        print("cib: " + str(e), file=sys.stderr)
+        return 125
+    for d in os.environ.get("PATH", "").split(":"):
+        real = os.path.join(d, "docker")
+        if d and os.path.abspath(d) != here and os.access(real, os.X_OK):
+            os.execv(real, [real] + args)
+    print("cib: docker is not installed on this builder", file=sys.stderr)
+    return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main())

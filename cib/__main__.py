@@ -1,0 +1,330 @@
+"""The command line. Plain text and exit codes, so that every agent can use it."""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+from . import config, direct
+from .builder import BuilderError, ConnectionLost
+from .client import ServiceError, ask
+from .direct import finish, minutes
+from .snapshot import SnapshotError
+
+WORDS = {"passed": "PASS", "failed": "FAIL", "timeout": "FAIL", "cancelled": "CANCELLED", "infra": "INFRA"}
+UNIT = """[Unit]
+Description=CI balancer
+
+[Service]
+ExecStart="{cib}" serve
+Restart=always
+RestartSec=2
+# Jobs on this host outlive a restart of the service.
+KillMode=process
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def add_json(p):
+    p.add_argument("--json", action="store_true", help="print the data instead of text")
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="cib", description="Runs a project's CI on a shared builder. Rules: RULES.md")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, text in (("run", "submit this checkout and wait"), ("submit", "queue this checkout")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("job", nargs="?", default="ci")
+        s.add_argument("--commit", help="test this commit instead of the current files")
+        s.add_argument("--fresh", action="store_true", help="also delete old build output first")
+        s.add_argument("--host", help="only on this builder")
+        add_json(s)
+        if name == "run":
+            s.add_argument("--max", type=minutes, default=9, help="minutes to wait (default 9)")
+    s = sub.add_parser("wait", help="wait for a job and print its result")
+    s.add_argument("id")
+    s.add_argument("--max", type=minutes, default=9, help="minutes to wait (default 9)")
+    add_json(s)
+    for name, text in (("status", "show one job"), ("cancel", "stop a job"), ("log", "print what is saved of a job's log")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("id")
+        if name == "status":
+            add_json(s)
+    s = sub.add_parser("list", help="recent jobs")
+    s.add_argument("--here", action="store_true", help="only of this checkout")
+    add_json(s)
+    add_json(sub.add_parser("hosts", help="the builders, their load and their jobs"))
+    s = sub.add_parser("history", help="how busy the builders were, and with which jobs")
+    s.add_argument("host", nargs="?", help="only this builder")
+    s.add_argument("--hours", type=float, default=24, help="how far back (default 24, at most 336)")
+    add_json(s)
+    s = sub.add_parser("check", help="look for common breaks of the rules in this project")
+    s.add_argument("job", nargs="?", default="ci")
+    sub.add_parser("rules", help="print the rules for projects and agents")
+    h = sub.add_parser("host", help="add, drain or remove a builder").add_subparsers(dest="action", required=True)
+    s = h.add_parser("add", help="try out a new builder and add it")
+    s.add_argument("name")
+    s.add_argument("--ssh", help="SSH alias, if it differs from the name")
+    s.add_argument("--root", help="folder for CI files there (default .cib in the home folder)")
+    for name, text in (("drain", "give it no new jobs"), ("undrain", "give it jobs again"), ("remove", "forget it")):
+        s = h.add_parser(name, help=text)
+        s.add_argument("name")
+    s.add_argument("--force", action="store_true", help="it is dead: end its jobs as INFRA")
+    direct.add_commands(sub.add_parser("direct", help="use one builder past the queue, to test the builder itself"))
+    sub.add_parser("serve", help="run the service in the foreground")
+    sub.add_parser("install", help="run the service now and at every start of this computer")
+    return p
+
+
+def show(job):
+    """One job on one line."""
+    where = " on " + job["host"] if job["host"] else ""
+    return "%s  %-9s %s/%s%s  %s" % (job["id"], job["state"], job["project"], job["name"], where, job["checkout"])
+
+
+def report(job, as_json=False):
+    """Print a job's outcome. The last line is always the result."""
+    word = WORDS.get(job["state"], "STILL RUNNING")
+    if as_json:
+        print(json.dumps(dict(job, outcome=word)))
+        return direct.EXIT[word]
+    if word == "STILL RUNNING":
+        print(show(job))
+        for line in job["waiting"]:
+            print("  waiting for " + line)
+        return finish(word, "wait again: cib wait %s" % job["id"])
+    if job["log"]:
+        with open(job["log"], errors="replace") as f:
+            print("\n".join(f.read().splitlines()[-40:]))
+    result = job["result"] or {}
+    print("job %s, exit code %s, commit %s, files %s" % (job["id"], result.get("exit_code"), job["head"], job["tree"]))
+    if job.get("builder_log"):
+        print("full log: " + job["builder_log"])
+    if result.get("leftovers"):
+        print("the job left these behind, now removed: " + ", ".join(result["leftovers"]))
+    if job["noisy"]:
+        print("NOISY: other work disturbed this timing job, so do not trust its times")
+    if job["state"] == "timeout":
+        print("the job ran past its time limit")
+    if job["reason"]:
+        print(job["reason"])
+    try:
+        if word in ("PASS", "FAIL") and not ask("same", id=job["id"]):
+            print("NOTE: the checkout has changed since; this result is for the files that were submitted")
+    except ServiceError:
+        pass  # for example, the checkout is gone
+    return finish(word)
+
+
+def submit(a):
+    job = ask("submit", checkout=os.getcwd(), job=a.job, commit=a.commit, fresh=a.fresh, host=a.host)
+    if a.json and a.command == "submit":
+        print(json.dumps(job))
+        return job
+    if not a.json:
+        for warning in job["warnings"]:
+            print("note: " + warning)
+        print("QUEUED, NOT A RESULT: job %s%s\n  checkout %s\n  commit %s\n  files %s" % (
+            job["id"], "" if job["new"] else " (already active for the same files)", job["checkout"], job["head"], job["tree"]),
+            flush=True)
+        for line in job["waiting"]:
+            print("  waiting for " + line, flush=True)
+        if a.command == "submit":
+            print("result: cib wait %s" % job["id"], flush=True)
+    return job
+
+
+def wait(id, most, as_json):
+    end = time.monotonic() + most * 60
+    job = None
+    try:
+        while True:
+            left = end - time.monotonic()
+            job = ask("wait", patience=60, id=id, seconds=max(0, min(25, left)))
+            if job["state"] in WORDS or left <= 0:
+                break
+    except KeyboardInterrupt:  # only the waiting stopped, not the job
+        job = job or ask("status", id=id)
+    return report(job, as_json)
+
+
+def hosts(a):
+    found = ask("hosts")
+    if a.json:
+        print(json.dumps(found))
+        return 0
+    for h in found:
+        state = "offline" if not h["online"] else "drained" if h["drained"] else "online"
+        print("%s: %s, projects: %s" % (h["name"], state, ", ".join(h["projects"]) or "none yet"))
+        if h["load"]:
+            load = h["load"]
+            print("  %.1f of %d CPUs busy (%.1f by CI), %d of %d MB free, disk %d%% free, waiting for disk %d%%" % (
+                load["busy_cpus"], h["size"][0], load["own_cpus"], load["memory_free"], h["size"][1],
+                load["disk_free"] * 100, load["io_pressure"]))
+        for id in h["jobs"]:
+            print("  job " + id)
+        for attempt in h["to_clean"]:
+            print("  still to clean up: " + attempt)
+    return 0
+
+
+def history(a):
+    found = ask("history", hours=a.hours, **({"host": a.host} if a.host else {}))
+    if a.json:
+        print(json.dumps(found))
+        return 0
+    if not any(found.values()):
+        print("nothing is recorded for this time")
+    for name, rows in found.items():
+        size = next((r for r in reversed(rows) if r["looks"]), None)
+        if rows:
+            print("%s%s" % (name, ": %d CPUs, %.0f GB of memory" % (size["cpus"], size["memory"] / 1024) if size else ""))
+            print("  from          CPUs busy   by CI   other  memory used  disk wait  jobs")
+        for r in rows:
+            if r["looks"]:
+                text = "%9.1f  %6.1f  %6.1f  %8.1f GB  %8.0f%%" % (
+                    r["busy_cpus"], r["own_cpus"], max(0, r["busy_cpus"] - r["own_cpus"]), r["memory_used"] / 1024, r["io_pressure"])
+                if r["offline"]:
+                    text += "  offline %.0f%% of the time" % (r["offline"] * 100)
+            else:
+                text = "%9s" % ("offline" if r["offline"] else "no data")
+            print("  %s  %s  %s" % (time.strftime("%b %d %H:%M", time.localtime(r["at"])), text, ", ".join(
+                "%s/%s %s" % (j["project"], j["name"], j["state"]) for j in r["jobs"])))
+    return 0
+
+
+def host(a):
+    if a.action == "add":
+        from . import hosts as trial
+        return trial.add(a.name, {"ssh": a.ssh, "root": a.root})
+    if a.action == "remove":
+        done = ask("remove", name=a.name, force=a.force)
+        for id in done["ended"]:
+            print("ended as INFRA: " + id)
+        for id in done["stuck"]:
+            print("only %s could run this queued job; cancel it or allow another builder: %s" % (a.name, id))
+    else:
+        ask("drain", name=a.name, on=a.action == "drain")
+    print("%s: %s" % (a.name, {"drain": "gets no new jobs", "undrain": "gets jobs again", "remove": "removed"}[a.action]))
+    return 0
+
+
+def check(a):
+    from .check import check as look
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if root.returncode:
+        raise SnapshotError("not inside a git repository")
+    root = root.stdout.rstrip("\n")
+    spec = config.load(root, a.job)[1]
+    findings = look(root, spec["command"])
+    print("\n".join(findings) or "nothing found. This does not prove that every rule is kept")
+    return 1 if findings else 0
+
+
+def unit(cib):
+    return UNIT.format(cib=cib.replace("%", "%%"))
+
+
+def install():
+    cib = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "cib")
+    folder = os.path.expanduser("~/.config/systemd/user")
+    os.makedirs(folder, exist_ok=True)
+    with open(folder + "/cib.service", "w") as f:
+        f.write(unit(cib))
+    os.makedirs(config.hosts_folder(), exist_ok=True)
+    link = os.path.expanduser("~/.local/bin/cib")
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    # Another balancer checkout may be replaced, and a link to nothing.
+    ours = os.path.join(os.path.dirname(os.path.realpath(link)), "..", "cib", "remote", "agent.py")
+    if os.path.exists(link) and not (os.path.islink(link) and os.path.exists(ours)):
+        print("%s is another program and stays; call %s instead" % (link, cib))
+    else:
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(cib, link)
+        if os.path.dirname(link) not in os.environ.get("PATH", "").split(":"):
+            print("%s is not in your PATH; add it, or call %s" % (os.path.dirname(link), link))
+    for command in (["daemon-reload"], ["enable", "cib"], ["restart", "cib"]):
+        subprocess.run(["systemctl", "--user", *command], check=True)
+    version = ask("ping", patience=20)
+    print("the balancer runs, process %d" % version["pid"])
+    return 0
+
+
+def serve():
+    from .daemon import Daemon, Problem
+    try:
+        Daemon(config.home()).serve()
+    except Problem as e:
+        print("cib: %s" % e, file=sys.stderr)
+        return 3
+
+
+def run(a):
+    if a.command == "direct":
+        return direct.main(a)
+    if a.command == "serve":
+        return serve()
+    if a.command == "rules":
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "RULES.md")) as f:
+            print(f.read(), end="")
+        return 0
+    if a.command == "install":
+        return install()
+    if a.command in ("run", "submit"):
+        job = submit(a)
+        return wait(job["id"], a.max, a.json) if a.command == "run" else 0
+    if a.command == "wait":
+        return wait(a.id, a.max, a.json)
+    if a.command == "status":
+        job = ask("status", id=a.id)
+        print(json.dumps(job) if a.json else "\n".join([show(job), *("  waiting for " + w for w in job["waiting"]),
+                                                        *(["  " + job["reason"]] if job["reason"] else [])]))
+        return 0
+    if a.command == "cancel":
+        print("cancel requested; job is " + ask("cancel", id=a.id)["state"])
+        return 0
+    if a.command == "log":
+        job = ask("status", id=a.id)
+        if not job["log"]:
+            print("no log is saved yet; the job is %s%s" % (job["state"], "; " + job["builder_log"] if job.get("builder_log") else ""))
+            return 1
+        with open(job["log"], errors="replace") as f:
+            sys.stdout.write(f.read())
+        return 0
+    if a.command == "list":
+        jobs = ask("list", **({"checkout": os.getcwd()} if a.here else {}))
+        print(json.dumps(jobs) if a.json else "\n".join(map(show, jobs)) or "no jobs")
+        return 0
+    return {"hosts": hosts, "history": history, "host": host, "check": check}[a.command](a)
+
+
+def main():
+    # Text that this terminal cannot show must not turn into an error.
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
+    a = parser().parse_args()
+    if a.command != "serve":
+        # Agents stop slow commands with SIGTERM. Treat it like Ctrl-C, so cleanup runs.
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return run(a)
+    except KeyboardInterrupt:
+        if a.command in ("run", "submit"):
+            return finish("INFRA", "cib: interrupted; the job may be queued already, look with: cib list --here")
+        return finish("INFRA", "cib: interrupted")
+    except (SnapshotError, config.ConfigError, BuilderError, ConnectionLost, ServiceError) as e:
+        return finish("INFRA", "cib: %s" % e)
+    except Exception:  # a bug in cib says nothing about the code under test
+        traceback.print_exc(file=sys.stdout)
+        return finish("INFRA", "cib: internal error")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

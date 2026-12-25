@@ -1,0 +1,4 @@
+# The computer the balancer itself runs on.
+ssh = "local"
+root = "/var/tmp/cib"          # folder for CI files, for example on a separate disk
+projects = ["myproject"]       # the projects that may run here
