@@ -1,5 +1,6 @@
 """The command line. Plain text and exit codes, so that every agent can use it."""
 import argparse
+import base64
 import json
 import os
 import signal
@@ -56,6 +57,8 @@ def parser():
         s.add_argument("id")
         if name == "status":
             add_json(s)
+        if name == "log":
+            s.add_argument("--full", action="store_true", help="the whole log, from the builder; also while the job runs")
     s = sub.add_parser("list", help="recent jobs")
     s.add_argument("--here", action="store_true", help="only of this checkout")
     add_json(s)
@@ -290,6 +293,21 @@ def run(a):
     if a.command == "cancel":
         print("cancel requested; job is " + ask("cancel", id=a.id)["state"])
         return 0
+    if a.command == "log":
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # end quietly when the reader, such as head, has enough
+    if a.command == "log" and a.full:
+        done = 0
+        try:
+            while piece := base64.b64decode(ask("piece", id=a.id, offset=done)):
+                sys.stdout.buffer.write(piece)
+                sys.stdout.buffer.flush()
+                done += len(piece)
+        except ServiceError as e:  # not into the log itself
+            print("cib: %s" % e, file=sys.stderr)
+            return direct.EXIT["INFRA"]
+        if not done:
+            print("the job has written nothing, or its builder no longer has the log", file=sys.stderr)
+        return 0 if done else 1
     if a.command == "log":
         job = ask("status", id=a.id)
         if not job["log"]:

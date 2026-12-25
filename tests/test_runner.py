@@ -707,7 +707,7 @@ class Containers(Case):
         a = self.start(self.repo(), "docker run --pull=never --network none --cpus 0.5 %s timeout 1200 %s" % (IMAGE, spin))
         find = "docker ps -q --no-trunc --filter label=cib.attempt=" + a
         self.until(lambda: self.sh(find))
-        # The builder may run real jobs as well, so the agent gets to see only these two containers.
+        # The builder may run other jobs as well, so the agent gets to see only these two containers and no programs or builds.
         code = """if 1:
             import importlib.util, json, sys
             spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
@@ -716,6 +716,7 @@ class Containers(Case):
             real = m.Cleaner.docker_lines
             m.Cleaner.docker_lines = lambda self, *args: [
                 line for line in real(self, *args) if args[0] != "ps" or line.split(" ")[0] in sys.argv[3:]]
+            m.job_processes = lambda: ({}, False, False)
             print(json.dumps(m.Agent(sys.argv[2]).op_load({})))"""
         load = json.loads(self.sh("python3 -I -B -c %s %s %s %s $(%s)" % (
             shlex.quote(code), shlex.quote(self.b.agent), shlex.quote(self.root), other, find)))
@@ -723,6 +724,28 @@ class Containers(Case):
         self.b.wait(a, 400, 0.5)
         self.assertTrue(0.3 < load["own_cpus"] < 0.7, load)
         self.assertGreaterEqual(load["busy_cpus"], load["own_cpus"])
+
+    def test_load_counts_the_image_build_of_a_job(self):
+        r = self.repo()
+        write(r, "Dockerfile", "FROM %s\nARG CIB_ATTEMPT\nRUN echo $CIB_ATTEMPT; timeout 100 sh -c 'while :; do :; done'; true\n" % IMAGE)
+        a = self.start(r, "docker build -q --network none --build-arg CIB_ATTEMPT --iidfile .id . && docker image rm $(cat .id)")
+        # Only build steps may count here, no container or program, for real jobs may run beside this one.
+        # Someone else may be building just now. That case has its own tests; here it is left out.
+        code = """if 1:
+            import importlib.util, json, sys
+            spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            real = m.job_processes
+            m.job_processes = lambda: ({}, real()[1], False)
+            lines = m.Cleaner.docker_lines
+            m.Cleaner.docker_lines = lambda self, *args: [] if args[0] == "ps" else lines(self, *args)
+            print(json.dumps([m.Agent(sys.argv[2]).op_load({}), real()[1], len(m.build_steps())]))"""
+        look = lambda: json.loads(self.sh("python3 -I -B -c %s %s %s %s" % (
+            shlex.quote(code), shlex.quote(self.b.agent), shlex.quote(self.root), a)))
+        self.until(lambda: look()[1:] >= [True, 1] and look()[0]["own_cpus"] > 0.3)
+        self.b.cancel(a)
+        self.b.wait(a, 400, 0.5)
 
     def test_late_compose_container_is_removed_later(self):
         r = self.repo()

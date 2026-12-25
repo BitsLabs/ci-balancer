@@ -4,6 +4,7 @@ One thread per builder looks after it (poll), one hands out queued jobs
 (schedule), and each start has its own (launch). The store decides who wins
 when two of them want to change the same job.
 """
+import base64
 import fcntl
 import json
 import math
@@ -443,6 +444,20 @@ class Daemon:
 
     def op_status(self, r):
         return self.describe(self.find(r))
+
+    def op_piece(self, r):
+        """A piece of the whole log, straight from the builder."""
+        job = self.find(r)
+        if not job["attempt"] or not job["host"]:
+            raise Problem("the job has not started, so there is no log")
+        with self.lock:
+            host = self.hosts.get(job["host"])
+        if not host:
+            raise Problem("the whole log cannot be read: builder %s was removed. What is saved: cib log %s" % (job["host"], job["id"]))
+        try:
+            return base64.b64encode(host.builder.log(job["attempt"], int(r["offset"]))).decode()
+        except (ConnectionLost, BuilderError) as e:
+            raise Problem("the whole log cannot be read: %s. What is saved: cib log %s" % (e, job["id"]))
 
     def op_wait(self, r):
         """Answer when the job ends, or after some seconds. Callers ask again."""

@@ -941,8 +941,9 @@ class LoadParts(Folder):
         self.m.PROC, self.m.CGROUPS = self.dir + "/proc", self.dir + "/groups"
         self.asked = []
         self.containers, self.docker_error = {
-            "aa": "a1  ", "bb": " cib-a2 1", "cc": " other 1", "dd": "  ",
-            "ee": " cib-a2 "}, None  # ee: someone runs an image that a job's Compose built
+            "aa": "a1   n1", "bb": " cib-a2 1 n2", "cc": " other 1 n3", "dd": "   n4",
+            "ee": " cib-a2  n5"}, None  # ee: someone runs an image that a job's Compose built
+        self.processes, self.steps = {}, {}
         write(self.m.PROC, "meminfo", "MemTotal: 16384000 kB\nMemFree: 1 kB\nMemAvailable: 8192000 kB\n")
         write(self.m.PROC, "pressure/io", "some avg10=1.00 avg60=12.50 avg300=3.00 total=5\nfull avg10=0.00 avg60=9.00 avg300=0.00 total=1\n")
         self.clock = 0
@@ -967,6 +968,28 @@ class LoadParts(Folder):
             write(self.m.CGROUPS, group + "/cpu.stat", "usage_usec %d\nuser_usec 1\n" % (self.clock * 500000))
             write(self.m.CGROUPS, group + "/memory.current", str(300 << 20))
             write(self.m.CGROUPS, group + "/memory.stat", "anon 5\ninactive_file %d\n" % (100 << 20))
+        for name, cores in self.steps.items():
+            group = "system.slice/system.slice:docker:" + name
+            write(self.m.CGROUPS, group + "/cpu.stat", "usage_usec %d\n" % (self.clock * cores * 1e6))
+            write(self.m.CGROUPS, group + "/memory.current", str(50 << 20))
+            write(self.m.CGROUPS, group + "/memory.stat", "inactive_file 0\n")
+        for pid, p in self.processes.items():
+            self.process(pid, **p)
+
+    def process(self, pid, command="make ci", job="", cores=0, children=0, parent=1, group="/user.slice", since=0, state="S", hidden=False):
+        """Write one entry of /proc. It uses this many cores itself and has already waited for children that used some ticks."""
+        used = int((self.clock - since) * cores * 100)
+        write(self.m.PROC, "%d/stat" % pid, "%d (a) b) %s %d %s %d 0 %d 0 0\n" % (pid, state, parent, " ".join("0" * 9), used, children))
+        write(self.m.PROC, "%d/environ" % pid, "A=1\0" + ("CIB_ATTEMPT=%s\0" % job if job else ""))
+        write(self.m.PROC, "%d/cmdline" % pid, command.replace(" ", "\0") + "\0")
+        write(self.m.PROC, "%d/cgroup" % pid, "0::%s\n" % group)
+        write(self.m.PROC, "%d/smaps_rollup" % pid, "0-1 ---p 0 0:0 0 [rollup]\nRss: 90000 kB\nPss: 40960 kB\nPss_Anon:   20480 kB\nPss_File: 9 kB\n")
+        if state == "Z":  # its other files are empty or refuse to be read
+            write(self.m.PROC, "%d/cmdline" % pid, "")
+        if hidden or state == "Z":
+            for name in ("environ", "smaps_rollup"):
+                os.unlink(self.m.PROC + "/%d/%s" % (pid, name))
+                os.makedirs(self.m.PROC + "/%d/%s" % (pid, name), exist_ok=True)  # reading it raises an OSError
 
     def docker(self, *args):
         self.asked.append(args)
@@ -990,6 +1013,131 @@ class LoadParts(Folder):
         self.assertEqual(got, {"cpus": 8, "memory": 16000, "busy_cpus": 3, "own_cpus": 1, "memory_free": 8000,
                                "own_memory": 400, "io_pressure": 12.5})
 
+    def own(self, **containers):
+        """(cores, MB) that count as the balancer's, without the two containers of the other tests."""
+        self.containers = containers
+        self.tick(0)
+        got = self.load()
+        return got["own_cpus"], got["own_memory"]
+
+    def test_programs_a_job_runs_itself(self):
+        self.processes = {10: dict(job="a1", cores=0.5), 11: dict(command="make ci", cores=2),
+                          # These count with their container and their build step, if at all.
+                          12: dict(job="a1", cores=1, group="/system.slice/docker-aa.scope"),
+                          13: dict(job="a1", cores=1, group="/system.slice/system.slice:docker:s1")}
+        self.assertEqual(self.own(), (0.5, 20))
+
+    def while_measuring(self, change):
+        """Cores that count as the balancer's when this happens in the middle."""
+        real = self.tick
+
+        def tick(seconds):
+            if seconds:
+                change()
+            real(seconds)
+        with mock.patch.object(self.m.time, "sleep", tick):
+            return self.own()[0]
+
+    def end(self, *pids):
+        for pid in pids:
+            del self.processes[pid]
+            shutil.rmtree(self.m.PROC + "/%d" % pid)
+
+    def test_program_and_its_parent_end_while_measuring(self):
+        self.clock = 100
+        self.processes = {10: dict(job="a1"), 11: dict(job="a1", parent=10), 12: dict(job="a1", cores=1, parent=11)}
+
+        def change():
+            self.end(11, 12)
+            self.processes[10]["children"] = 10100
+        self.assertEqual(self.while_measuring(change), 0.5)
+
+    def test_programs_that_hide_their_environment(self):
+        """Zombies, programs of another user, and those started without one: known by their parent."""
+        for how in (dict(state="Z"), dict(hidden=True), dict()):
+            self.clock = 100
+            self.processes = {10: dict(job="a1"), 11: dict(cores=1, parent=10, **how), 12: dict(cores=1, parent=11, **how)}
+            if how.get("state") == "Z":
+                self.processes[11]["cores"] = self.processes[12]["cores"] = 0
+                self.processes[11]["children"], self.processes[12]["children"] = 5000, 5000
+
+            def change():
+                self.end(11, 12)
+                self.processes[10]["children"] = 10000 if how.get("state") == "Z" else 20100
+            self.assertEqual(self.while_measuring(change), 0 if how.get("state") == "Z" else 0.5, how)
+
+    def test_parents_that_go_round_in_a_circle(self):
+        """Numbers are used again while the list is read, so it may not fit together."""
+        self.processes = {10: dict(job="a1", cores=0.5, parent=11), 11: dict(parent=12), 12: dict(parent=11), 13: dict(parent=12)}
+        self.assertEqual(self.own()[0], 0.5)
+
+    def test_never_more_than_the_host_did(self):
+        self.processes = {10: dict(job="a1", cores=50)}
+        self.assertEqual(self.own()[0], 3)
+
+    def test_program_that_ends_while_measuring(self):
+        """Its whole time goes to its parent then, not only what it used in these seconds."""
+        self.clock = 100
+        self.processes = {10: dict(job="a1"), 11: dict(job="a1", cores=1, parent=10), 12: dict(job="a1", cores=1, parent=7)}
+        real = self.tick
+
+        def tick(seconds):
+            if seconds:
+                for pid in (11, 12):
+                    del self.processes[pid]
+                    shutil.rmtree(self.m.PROC + "/%d" % pid)
+                self.processes[10]["children"] = 10100  # number 11 ran for one more second
+            real(seconds)
+        with mock.patch.object(self.m.time, "sleep", tick):
+            self.assertEqual(self.own()[0], 0.5)
+
+    def test_image_builds_of_jobs(self):
+        """Docker's builder works for everybody, so its work is a job's only if nobody else is building."""
+        self.steps = {"s1": 0.5}
+        ours = dict(job="a1", command="/usr/bin/docker build .")
+        for others, count in (([], 1), (["docker run --name build x", "docker ps", "vim docker build"], 1),
+                              (["docker build ."], 0), (["docker --debug buildx build ."], 0), (["docker image build ."], 0),
+                              (["docker-buildx buildx bake"], 0), (["/usr/bin/docker compose -f x build"], 0),
+                              (["docker compose up --build"], 0), (["docker-compose up"], 0), (["sudo docker build ."], 0),
+                              (["docker builder build ."], 0), (["docker system dial-stdio"], 0)):
+            self.processes = {10: ours, **{20 + n: dict(command=c) for n, c in enumerate(others)}}
+            self.assertEqual(self.own(), (0.5 * count, 20 + 50 * count), others)
+            shutil.rmtree(self.m.PROC + "/20", ignore_errors=True)
+            shutil.rmtree(self.m.PROC + "/21", ignore_errors=True)
+            shutil.rmtree(self.m.PROC + "/22", ignore_errors=True)
+        self.processes = {10: dict(job="a1")}  # it builds nothing, so someone else does, whom we do not see
+        self.assertEqual(self.own(), (0, 20))
+
+    def test_builder_in_a_container(self):
+        self.processes = {10: dict(job="a1", command="docker buildx build .")}
+        self.assertEqual(self.own(bb="   buildx_buildkit_mine0", cc="   my_buildx_buildkit_0"), (0.5, 220))
+
+    def test_build_step_that_starts_while_measuring(self):
+        self.processes = {10: dict(job="a1", command="docker build .")}
+        real = self.tick
+
+        def tick(seconds):
+            if seconds:
+                self.steps = {"new": 0.25}
+            real(seconds)
+        with mock.patch.object(self.m.time, "sleep", tick):
+            self.assertEqual(self.own()[0], 0.25)
+
+    def test_someone_else_starts_to_build_while_measuring(self):
+        self.processes, self.steps = {10: dict(job="a1", command="docker build .")}, {"s1": 0.5}
+        real = self.tick
+
+        def tick(seconds):
+            if seconds:
+                self.processes[20] = dict(command="docker build .")
+            real(seconds)
+        with mock.patch.object(self.m.time, "sleep", tick):
+            self.assertEqual(self.own()[0], 0)
+
+    def test_someone_else_stops_building_while_measuring(self):
+        self.processes, self.steps = {10: dict(job="a1", command="docker build ."), 20: dict(command="docker build .")}, {"s1": 0.5}
+        self.assertEqual(self.while_measuring(lambda: self.end(20)), 0)
+
     def test_own_containers_without_limits_get_the_jobs(self):
         """Compose services and image builds do not get them from the wrapper."""
         for attempt in ("a1", "a2"):
@@ -1001,7 +1149,7 @@ class LoadParts(Folder):
             write(self.m.CGROUPS, group + "/memory.max", memory + "\n")
         memory = ("--memory", "700m", "--memory-swap", "1400m")
         for project in ("cib-a2", "cib-a2-dev-check"):
-            self.containers["bb"], self.asked = " %s 1" % project, []
+            self.containers["bb"], self.asked = " %s 1 n2" % project, []
             self.load()
             self.assertEqual([a for a in self.asked if a[0] == "update"],
                              [("update", "--cpus", "1.5", *memory, "aa"), ("update", *memory, "bb")], project)

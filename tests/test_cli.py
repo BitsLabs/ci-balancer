@@ -57,6 +57,37 @@ class Shell(Case):
 
 
 class Using(Shell):
+    def test_whole_log(self):
+        """The service saves only the end of a log; the builder has all of it."""
+        self.start()
+        id = self.submit()
+        self.assertIn("has not started", self.cib("log", "--full", id)[1])
+        self.turn()
+        log = b"".join(b"%07d \xc3\xa4\xff\n" % n for n in range(40000))
+        self.world.hosts["x"]["log"] = log[:70000]
+        full = lambda: subprocess.run([CIB, "log", "--full", id], cwd=self.r, env=self.env, capture_output=True, timeout=100)
+        self.assertEqual((full().returncode, full().stdout), (0, log[:70000]))  # while it runs
+        self.world.hosts["x"]["log"] = log
+        self.world.end("x", id + "-1")
+        self.turn()
+        p = full()
+        self.assertEqual((p.returncode, p.stdout == log, p.stderr), (0, True, b""))
+        for full_log in ([], ["--full"]):  # a reader that stops early, such as head, is no error
+            p = subprocess.run(["/bin/bash", "-c", '"$@" 2>"$0" | head -c 8', self.dir + "/err", CIB, "log", *full_log, id],
+                               cwd=self.r, env=self.env, capture_output=True, timeout=100)
+            with open(self.dir + "/err") as f:
+                self.assertEqual((len(p.stdout), f.read()), (8, ""))
+        self.world.hosts["x"]["log"] = b""  # deleted after some days
+        self.assertEqual((full().returncode, b"no longer has" in full().stderr), (1, True))
+        self.world.hosts["x"]["up"] = False
+        p = full()
+        self.assertEqual((p.returncode, b"cannot be read" in p.stderr), (3, True), p.stderr)
+        os.unlink(self.dir + "/hosts/x.toml")
+        self.turn()
+        p = full()
+        self.assertEqual((p.returncode, b"cannot be read" in p.stderr), (3, True), p.stderr)
+        self.assertEqual(self.cib("log", id)[0], 0)  # the saved end is still there
+
     def test_every_outcome(self):
         self.start()
         for n, (state, code, word) in enumerate((("passed", 0, "PASS"), ("failed", 1, "FAIL"), ("timeout", 1, "FAIL"), ("infra", 3, "INFRA"),

@@ -16,6 +16,7 @@ supervisor still holds the lock (running). Neither means the job was lost.
 import contextlib
 import ctypes
 import fcntl
+import glob
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -277,28 +278,41 @@ class Agent:
         return name or whole
 
     def op_load(self, r):
-        """How busy this host is, and how much of that comes from the balancer's containers.
+        """How busy this host is, and how much of that comes from the balancer's jobs.
 
         Anything that cannot be measured counts as someone else's work, so the
-        answer never promises more room than there is.
+        answer does not promise more room than there is. There is one gap: a build
+        that someone else starts without a docker command, over Docker's API, is
+        taken for a job's if a job builds at the same time.
         """
-        docker, own, disks = Cleaner("load"), [], [self.root]
+        docker, own, builders, disks = Cleaner("load"), [], [], [self.root]
         if docker.docker_ok:
             try:
                 disks += docker.docker_lines("info", "--format", "{{.DockerRootDir}}")
                 for line in docker.docker_lines("ps", "--no-trunc", "--format", '{{.ID}} {{.Label "cib.attempt"}} '
                                                 '{{.Label "com.docker.compose.project"}} '
-                                                '{{.Label "com.docker.compose.container-number"}}'):
-                    name, attempt, project, number = line.split(" ")
+                                                '{{.Label "com.docker.compose.container-number"}} {{.Names}}'):
+                    name, attempt, project, number, called = line.split(" ")
+                    if called.startswith("buildx_buildkit_"):
+                        builders.append("%s/system.slice/docker-%s.scope/" % (CGROUPS, name))
                     if attempt or (number and project.startswith("cib-")):
                         own.append("%s/system.slice/docker-%s.scope/" % (CGROUPS, name))
                         self.limit(docker, own[-1], name, attempt or self.job_of(project))
             except (OSError, subprocess.TimeoutExpired) as e:
                 raise Refused("docker", "docker does not answer: %s" % e)
-        start, busy, used = time.monotonic(), busy_seconds(), {g: group_seconds(g) for g in own}
+        start, busy, used = time.monotonic(), busy_seconds(), {g: group_seconds(g) for g in own + builders + build_steps()}
+        ours, building, others = job_processes()
         time.sleep(MEASURE)
         busy, passed = busy_seconds() - busy, time.monotonic() - start
-        used = {g: (group_seconds(g), before) for g, before in used.items()}
+        ours_now, building_now, others_now = job_processes()
+        if (building or building_now) and not others and not others_now:
+            own += builders + build_steps()
+        # A step that is new did all its work just now; a container that is new to us may be old.
+        used = {g: (group_seconds(g), used.get(g, 0)) for g in own}
+        # The time of a process that ended is in its parent now, or in a parent further up.
+        programs = (sum(p["seconds"] for p in ours_now.values())
+                    - sum(p["seconds"] for pid, p in ours.items() if pid in ours_now or any(a in ours_now for a in ancestors(pid, ours))))
+        own_cpus = (max(0, programs) + sum(now - before for now, before in used.values() if None not in (now, before))) / passed
         with open(PROC + "/meminfo") as f:
             memory = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in f}
         with open(PROC + "/pressure/io") as f:
@@ -306,9 +320,8 @@ class Agent:
         room = [os.statvfs(d) for d in disks]
         return {"cpus": os.cpu_count(), "memory": memory["MemTotal"], "memory_free": memory["MemAvailable"],
                 "busy_cpus": round(busy / passed, 2), "io_pressure": pressure,
-                "own_cpus": round(sum(now - before for now, before in used.values()
-                                      if None not in (now, before)) / passed, 2),
-                "own_memory": sum(group_memory(g) for g in own),
+                "own_cpus": round(min(own_cpus, busy / passed), 2),
+                "own_memory": sum(group_memory(g) for g in own) + sum(p["memory"] for p in ours_now.values()),
                 "disk_free": min(d.f_bavail / d.f_blocks for d in room)}
 
     def op_expire(self, r):
@@ -546,6 +559,57 @@ def busy_seconds():
     return (user + nice + system + irq + softirq + steal) / os.sysconf("SC_CLK_TCK")
 
 
+def build_steps():
+    """The groups in which Docker's own builder runs the steps of image builds."""
+    return [g + "/" for g in glob.glob(CGROUPS + "/system.slice/system.slice:docker:*")]
+
+
+def job_processes():
+    """Returns (the processes of jobs outside containers, does a job build an image, does someone else)."""
+    seen = {}
+    for pid in filter(str.isdigit, os.listdir(PROC)):
+        try:
+            with open("%s/%s/stat" % (PROC, pid)) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            with open("%s/%s/cmdline" % (PROC, pid), "rb") as f:
+                builds = builds_images(f.read().decode(errors="replace").rstrip("\0").split("\0"))
+        except OSError:
+            continue  # it has just ended
+        try:
+            with open("%s/%s/environ" % (PROC, pid), "rb") as f:
+                marked = any(v.startswith(b"CIB_ATTEMPT=") for v in f.read().split(b"\0"))
+        except OSError:
+            marked = False  # a zombie, or another user's
+        # Its own time, and that of children it has waited for.
+        seen[int(pid)] = {"parent": int(fields[1]), "seconds": sum(map(int, fields[11:15])) / os.sysconf("SC_CLK_TCK"),
+                          "marked": marked, "builds": builds}
+    ours = {pid: p for pid, p in seen.items() if p["marked"] or any(seen[a]["marked"] for a in ancestors(pid, seen))}
+    found = {}
+    for pid, p in ours.items():
+        try:
+            with open("%s/%d/cgroup" % (PROC, pid)) as f:
+                if re.search(r"/docker-|:docker:", f.read()):
+                    continue  # counted with its container
+        except OSError:
+            continue
+        found[pid] = dict(p, memory=0)
+        try:
+            with open("%s/%d/smaps_rollup" % (PROC, pid)) as f:  # its share of memory that several processes use
+                found[pid]["memory"] = sum(int(line.split()[1]) for line in f if line.startswith("Pss_Anon:")) >> 10
+        except OSError:
+            pass
+    return found, any(p["builds"] for p in ours.values()), any(p["builds"] for pid, p in seen.items() if pid not in ours)
+
+
+def ancestors(pid, processes):
+    """The parent, its parent and so on, as far as they are among these processes."""
+    passed = {pid}
+    while pid in processes and processes[pid]["parent"] in processes and processes[pid]["parent"] not in passed:
+        pid = processes[pid]["parent"]
+        passed.add(pid)
+        yield pid
+
+
 def group_seconds(group):
     """Processor time a container has used, or None when it is gone."""
     try:
@@ -606,6 +670,24 @@ def creates_containers(words):
     if rest[:1] == ["container"]:
         rest = rest[1:]
     return rest[:1] in (["run"], ["create"])
+
+
+def builds_images(words):
+    """Is this command line a docker client that may be building images?"""
+    words = skip_forwarders(words)
+    name = os.path.basename(words[0]) if words else ""
+    if name not in ("docker", "docker-buildx", "docker-compose"):
+        return False
+    wrapper = load_wrapper()  # not before: this is asked about every process of the host
+    rest = words[1:]
+    if name == "docker":
+        rest = rest[wrapper.skip_options(rest, 0, wrapper.GLOBAL_WITH_VALUE):]
+    if name == "docker-compose" or rest[:1] == ["compose"]:
+        rest = rest[1:] if rest[:1] == ["compose"] else rest
+        rest = rest[wrapper.skip_options(rest, 0, wrapper.COMPOSE_WITH_VALUE | {"-p", "--project-name"}):]
+        return rest[:1] in (["build"], ["up"], ["run"], ["create"])
+    return rest[:1] in (["build"], ["buildx"], ["builder"], ["bake"]) or rest[:2] in (
+        ["image", "build"], ["system", "dial-stdio"])  # the last one serves a client on another computer
 
 
 def attempt_number(attempt):

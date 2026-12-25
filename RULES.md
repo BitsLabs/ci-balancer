@@ -17,7 +17,7 @@ The command is `cib`, on the computer the balancer runs on. `cib rules` prints t
 7. **Containers write files as the calling user** (`--user "$(id -u):$(id -g)"`), so a workspace can be cleaned.
 
 8. **Clean up after yourself,** on success, failure and cancel: `docker run --rm`, `docker compose down -v` in a trap, and remove any image you tagged. The balancer removes a job's leftover processes, containers, networks and volumes and reports them, but it is a safety net. It does not remove images tagged with `docker build -t`. Build caches may stay.
-9. **Download in `setup`.** `setup` in `cib.toml` is a command that runs before the job's own, for example one that pulls the images and fills the package cache. It is tried three times, and if it never works, the job ends as `INFRA`. A broken download in the job's own command counts as `FAIL`. Do not build or test in `setup`: a mistake in the code would then look like `INFRA`. Each of the two may take `timeout_minutes`. What a failed try leaves running is stopped.
+9. **Download in `setup`.** `setup` in `cib.toml` is a command that runs before the job's own, for example one that pulls the images and fills the package cache. It is tried three times, and if it never works, the job ends as `INFRA`. A broken download in the job's own command counts as `FAIL`. Do not build or test in `setup`: a mistake in the code would then look like `INFRA`. One exception: an image that holds only pinned downloads and none of your code may be built there without a tag, to fill the build cache. Each of the two may take `timeout_minutes`. What a failed try leaves running is stopped.
 
 ## What a job gets
 
@@ -79,7 +79,7 @@ Exit codes: PASS 0, FAIL 1, wrong usage 2, INFRA 3, CANCELLED 4, STILL RUNNING 5
 - `cib host drain <name>` gives it no new jobs; `cib host undrain <name>` ends that. `cib host remove <name>` forgets it.
 - A dead builder is noticed after about a minute and gets no new jobs. `cib host remove --force <name>` ends its jobs as `INFRA`.
 - A builder that returns gets no new jobs until the remains of its old ones are gone.
-- `cib hosts` shows load, jobs and state. `cib history` shows the load and jobs of the last day, or up to 14 days with `--hours`. Only containers count as CI there; image builds and programs run directly by a job count as other work. `cib direct` uses one builder past the queue; it is only for testing a builder.
+- `cib hosts` shows load, jobs and state. `cib history` shows the load and jobs of the last day, or up to 14 days with `--hours`. Image builds count as CI only while nobody outside the balancer builds as well, because Docker does not say whose they are. A build that someone starts over Docker's API, without the `docker` command, is not noticed. `cib direct` uses one builder past the queue; it is only for testing a builder.
 
 ## Trust
 
